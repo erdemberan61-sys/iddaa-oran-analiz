@@ -32,7 +32,8 @@ jobs:
           unzip -q cmdtools.zip -d android-sdk
           mkdir -p android-sdk/cmdline-tools/latest
           mv android-sdk/cmdline-tools/bin android-sdk/cmdline-tools/lib android-sdk/cmdline-tools/NOTICE.txt android-sdk/cmdline-tools/source.properties android-sdk/cmdline-tools/latest/
-          yes | android-sdk/cmdline-tools/latest/bin/sdkmanager --sdk_root=$HOME/.buildozer/android/platform/android-sdk "platform-tools" "platforms;android-33" "build-tools;34.0.0"
+          ln -s $HOME/.buildozer/android/platform/android-sdk/cmdline-tools/latest $HOME/.buildozer/android/platform/android-sdk/tools
+          yes | android-sdk/tools/bin/sdkmanager --sdk_root=$HOME/.buildozer/android/platform/android-sdk "platform-tools" "platforms;android-33" "build-tools;34.0.0"
       - name: Build with Buildozer
         run: |
           yes | buildozer android debug
