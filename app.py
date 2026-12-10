@@ -6,7 +6,6 @@ from flask import Flask, render_template_string, redirect, url_for, request
 
 app = Flask(__name__)
 
-# Android üzerinde kalıcı uygulama dizinini kullan
 BASE_DIR = os.environ.get("ANDROID_PRIVATE", os.path.abspath(os.path.dirname(__file__)))
 DB_PATH = os.path.join(BASE_DIR, "iddaa_analiz.db")
 
@@ -166,6 +165,46 @@ def sonuc_guncelle():
     conn.close()
     return redirect(url_for("index"))
 
+def oran_bandi(val):
+    if not isinstance(val, (int, float)) or val <= 1.0:
+        return None
+    return round(int(val * 10) / 10.0, 1)
+
+def gecmis_analiz_yap(biten_maclar):
+    """Biten maçlardaki oran bantlarının gerçekleşme yüzdesini hesaplar."""
+    istatistik = {}
+    alanlar = [
+        ("ms_1", "kazanan_ms", "1"),
+        ("ms_0", "kazanan_ms", "0"),
+        ("ms_2", "kazanan_ms", "2"),
+        ("alt_25", "kazanan_au", "Alt"),
+        ("ust_25", "kazanan_au", "Üst"),
+        ("kg_var", "kazanan_kg", "Var"),
+        ("kg_yok", "kazanan_kg", "Yok"),
+        ("iy_1", "kazanan_iy", "1"),
+        ("iy_0", "kazanan_iy", "0"),
+        ("iy_2", "kazanan_iy", "2"),
+    ]
+    for m in biten_maclar:
+        for kolon, sonuc_kolon, hedef in alanlar:
+            bant = oran_bandi(m[kolon])
+            if bant is None:
+                continue
+            anahtar = (kolon, bant)
+            if anahtar not in istatistik:
+                istatistik[anahtar] = [0, 0]
+            istatistik[anahtar][0] += 1
+            if m[sonuc_kolon] == hedef:
+                istatistik[anahtar][1] += 1
+
+    yuksek_olasilik = {}
+    for anahtar, (toplam, tutan) in istatistik.items():
+        if toplam >= 3:
+            yuzde = round((tutan / toplam) * 100)
+            if yuzde >= 70:
+                yuksek_olasilik[anahtar] = (yuzde, toplam)
+    return yuksek_olasilik
+
 def fmt(val):
     return f"{val:.2f}" if isinstance(val, (int, float)) else "-"
 
@@ -200,11 +239,7 @@ HTML_TEMPLATE = """
             align-items: center;
             margin-bottom: 10px;
         }
-        .topbar-title h1 {
-            margin: 0;
-            font-size: 17px;
-            font-weight: 700;
-        }
+        .topbar-title h1 { margin: 0; font-size: 17px; font-weight: 700; }
         .topbar-badge {
             background: #facc15;
             color: #0f172a;
@@ -229,22 +264,27 @@ HTML_TEMPLATE = """
         .subbar {
             background-color: #004d29;
             display: flex;
-            padding: 6px 10px;
-            gap: 6px;
+            padding: 6px 8px;
+            gap: 4px;
         }
         .subbar a {
             flex: 1;
             text-align: center;
             text-decoration: none;
             color: #cbd5e1;
-            font-size: 12px;
-            font-weight: 600;
-            padding: 6px 4px;
+            font-size: 11px;
+            font-weight: 700;
+            padding: 7px 2px;
             border-radius: 5px;
         }
         .subbar a.active {
             background-color: #006837;
             color: #facc15;
+            border-bottom: 2px solid #facc15;
+        }
+        .subbar a.hot-tab.active {
+            background-color: #dc2626;
+            color: #ffffff;
             border-bottom: 2px solid #facc15;
         }
         .summary-bar {
@@ -272,6 +312,10 @@ HTML_TEMPLATE = """
             box-shadow: 0 1px 2px rgba(0,0,0,0.05);
             overflow: hidden;
         }
+        .match-card.hot-card {
+            border: 2px solid #dc2626;
+            box-shadow: 0 2px 8px rgba(220, 38, 38, 0.25);
+        }
         .match-header {
             background-color: #f8fafc;
             padding: 6px 10px;
@@ -283,6 +327,11 @@ HTML_TEMPLATE = """
             color: #475569;
             font-weight: 600;
         }
+        .match-card.hot-card .match-header {
+            background-color: #dc2626;
+            color: #ffffff;
+            border-bottom-color: #b91c1c;
+        }
         .match-body { padding: 8px 10px; }
         .teams-row {
             display: flex;
@@ -291,7 +340,7 @@ HTML_TEMPLATE = """
             margin-bottom: 8px;
         }
         .team-names { font-size: 14px; font-weight: 700; color: #0f172a; line-height: 1.35; }
-        .score-box { text-align: right; min-width: 78px; }
+        .score-box { text-align: right; min-width: 82px; }
         .score-ms {
             display: inline-block;
             background-color: #16a34a;
@@ -308,6 +357,15 @@ HTML_TEMPLATE = """
             color: #475569;
             font-size: 11px;
             font-weight: 700;
+            padding: 4px 8px;
+            border-radius: 5px;
+        }
+        .score-hot {
+            display: inline-block;
+            background-color: #dc2626;
+            color: #ffffff;
+            font-size: 11px;
+            font-weight: 800;
             padding: 4px 8px;
             border-radius: 5px;
         }
@@ -329,13 +387,29 @@ HTML_TEMPLATE = """
             padding: 2px 0;
         }
         .odd-val { color: #0f172a; font-size: 13px; font-weight: 800; padding: 4px 0; }
+        .odd-prob {
+            display: block;
+            font-size: 9px;
+            font-weight: 800;
+            padding-bottom: 2px;
+        }
+        /* GELEN SONUÇ: YEŞİL */
         .odd-box.won {
             border-color: #15803d;
             background-color: #16a34a;
-            box-shadow: 0 1px 3px rgba(22, 163, 74, 0.35);
         }
         .odd-box.won .odd-lbl { background-color: #15803d; color: #dcfce7; }
         .odd-box.won .odd-val { background-color: #16a34a; color: #ffffff; }
+
+        /* YÜKSEK TUTMA OLASILIĞI: KIRMIZI */
+        .odd-box.hot {
+            border-color: #b91c1c;
+            background-color: #dc2626;
+            box-shadow: 0 1px 4px rgba(220, 38, 38, 0.4);
+        }
+        .odd-box.hot .odd-lbl { background-color: #b91c1c; color: #fee2e2; }
+        .odd-box.hot .odd-val { background-color: #dc2626; color: #ffffff; }
+        .odd-box.hot .odd-prob { background-color: #dc2626; color: #fef08a; }
     </style>
 </head>
 <body>
@@ -356,34 +430,41 @@ HTML_TEMPLATE = """
 
     <div class="subbar">
         <a href="/?filtre=tumu" class="{{ 'active' if filtre=='tumu' else '' }}">TÜMÜ ({{ toplam }})</a>
-        <a href="/?filtre=bitti" class="{{ 'active' if filtre=='bitti' else '' }}">BİTENLER ({{ biten }})</a>
-        <a href="/?filtre=bekliyor" class="{{ 'active' if filtre=='bekliyor' else '' }}">BEKLEYENLER ({{ toplam - biten }})</a>
+        <a href="/?filtre=tahmin" class="hot-tab {{ 'active' if filtre=='tahmin' else '' }}">🔥 TAHMİN ({{ tahmin_sayisi }})</a>
+        <a href="/?filtre=bitti" class="{{ 'active' if filtre=='bitti' else '' }}">BİTEN ({{ biten }})</a>
+        <a href="/?filtre=bekliyor" class="{{ 'active' if filtre=='bekliyor' else '' }}">BEKLEYEN ({{ toplam - biten }})</a>
     </div>
 
     <div class="summary-bar">
         <div class="sum-item">
             <div class="sum-num">{{ toplam }}</div>
-            <div class="sum-lbl">Kayıtlı Maç</div>
+            <div class="sum-lbl">Kayıtlı</div>
         </div>
         <div class="sum-item">
             <div class="sum-num" style="color:#16a34a;">{{ biten }}</div>
-            <div class="sum-lbl">Sonuçlanan</div>
+            <div class="sum-lbl">Biten</div>
+        </div>
+        <div class="sum-item">
+            <div class="sum-num" style="color:#dc2626;">{{ tahmin_sayisi }}</div>
+            <div class="sum-lbl">Yüksek Olasılık</div>
         </div>
         <div class="sum-item">
             <div class="sum-num" style="color:#0284c7;">%{{ ust_yuzde }}</div>
             <div class="sum-lbl">2.5 Üst</div>
         </div>
-        <div class="sum-item">
-            <div class="sum-num" style="color:#d97706;">%{{ kg_yuzde }}</div>
-            <div class="sum-lbl">KG Var</div>
-        </div>
     </div>
 
-    {% for m in maclar %}
-    <div class="match-card">
+    {% for item in mac_listesi %}
+    {% set m = item.row %}
+    {% set p = item.tahminler %}
+    <div class="match-card {{ 'hot-card' if item.is_hot else '' }}">
         <div class="match-header">
             <span>🕒 {{ m['tarih_str'] }} • Kod: {{ m['iddaa_id'] }}</span>
-            <span>{{ 'SONUÇLANDI' if m['durum']=='Bitti' else 'BÜLTEN' }}</span>
+            <span>
+                {% if m['durum']=='Bitti' %}SONUÇLANDI
+                {% elif item.is_hot %}🔥 YÜKSEK OLASILIK (%{{ item.max_yuzde }})
+                {% else %}BÜLTEN{% endif %}
+            </span>
         </div>
         <div class="match-body">
             <div class="teams-row">
@@ -395,6 +476,8 @@ HTML_TEMPLATE = """
                     {% if m['durum'] == 'Bitti' %}
                         <span class="score-ms">MS {{ m['ms_skor'] }}</span>
                         <span class="score-iy">İY {{ m['iy_skor'] }}</span>
+                    {% elif item.is_hot %}
+                        <span class="score-hot">🔥 %{{ item.max_yuzde }}</span>
                     {% else %}
                         <span class="score-pending">Bekliyor</span>
                     {% endif %}
@@ -403,49 +486,27 @@ HTML_TEMPLATE = """
 
             <div class="odds-section">
                 <div class="odds-row">
-                    <div class="odd-box {{ 'won' if m['kazanan_ms']=='1' else '' }}">
-                        <div class="odd-lbl">1</div>
-                        <div class="odd-val">{{ fmt(m['ms_1']) }}</div>
+                    {% for kod, lbl, kaz in [('ms_1','1','1'), ('ms_0','0','0'), ('ms_2','2','2'), ('alt_25','Alt 2.5','Alt'), ('ust_25','Üst 2.5','Üst')] %}
+                    {% set kazan = (m['durum']=='Bitti' and ((kod.startswith('ms') and m['kazanan_ms']==kaz) or (kod.endswith('25') and m['kazanan_au']==kaz))) %}
+                    {% set sicak = (m['durum']=='Bekliyor' and kod in p) %}
+                    <div class="odd-box {{ 'won' if kazan else ('hot' if sicak else '') }}">
+                        <div class="odd-lbl">{{ lbl }}</div>
+                        <div class="odd-val">{{ fmt(m[kod]) }}</div>
+                        {% if sicak %}<span class="odd-prob">%{{ p[kod][0] }}</span>{% endif %}
                     </div>
-                    <div class="odd-box {{ 'won' if m['kazanan_ms']=='0' else '' }}">
-                        <div class="odd-lbl">0</div>
-                        <div class="odd-val">{{ fmt(m['ms_0']) }}</div>
-                    </div>
-                    <div class="odd-box {{ 'won' if m['kazanan_ms']=='2' else '' }}">
-                        <div class="odd-lbl">2</div>
-                        <div class="odd-val">{{ fmt(m['ms_2']) }}</div>
-                    </div>
-                    <div class="odd-box {{ 'won' if m['kazanan_au']=='Alt' else '' }}">
-                        <div class="odd-lbl">Alt 2.5</div>
-                        <div class="odd-val">{{ fmt(m['alt_25']) }}</div>
-                    </div>
-                    <div class="odd-box {{ 'won' if m['kazanan_au']=='Üst' else '' }}">
-                        <div class="odd-lbl">Üst 2.5</div>
-                        <div class="odd-val">{{ fmt(m['ust_25']) }}</div>
-                    </div>
+                    {% endfor %}
                 </div>
 
                 <div class="odds-row">
-                    <div class="odd-box {{ 'won' if m['kazanan_kg']=='Var' else '' }}">
-                        <div class="odd-lbl">KG Var</div>
-                        <div class="odd-val">{{ fmt(m['kg_var']) }}</div>
+                    {% for kod, lbl, kaz in [('kg_var','KG Var','Var'), ('kg_yok','KG Yok','Yok'), ('iy_1','İY 1','1'), ('iy_0','İY 0','0'), ('iy_2','İY 2','2')] %}
+                    {% set kazan = (m['durum']=='Bitti' and ((kod.startswith('kg') and m['kazanan_kg']==kaz) or (kod.startswith('iy') and m['kazanan_iy']==kaz))) %}
+                    {% set sicak = (m['durum']=='Bekliyor' and kod in p) %}
+                    <div class="odd-box {{ 'won' if kazan else ('hot' if sicak else '') }}">
+                        <div class="odd-lbl">{{ lbl }}</div>
+                        <div class="odd-val">{{ fmt(m[kod]) }}</div>
+                        {% if sicak %}<span class="odd-prob">%{{ p[kod][0] }}</span>{% endif %}
                     </div>
-                    <div class="odd-box {{ 'won' if m['kazanan_kg']=='Yok' else '' }}">
-                        <div class="odd-lbl">KG Yok</div>
-                        <div class="odd-val">{{ fmt(m['kg_yok']) }}</div>
-                    </div>
-                    <div class="odd-box {{ 'won' if m['kazanan_iy']=='1' else '' }}">
-                        <div class="odd-lbl">İY 1</div>
-                        <div class="odd-val">{{ fmt(m['iy_1']) }}</div>
-                    </div>
-                    <div class="odd-box {{ 'won' if m['kazanan_iy']=='0' else '' }}">
-                        <div class="odd-lbl">İY 0</div>
-                        <div class="odd-val">{{ fmt(m['iy_0']) }}</div>
-                    </div>
-                    <div class="odd-box {{ 'won' if m['kazanan_iy']=='2' else '' }}">
-                        <div class="odd-lbl">İY 2</div>
-                        <div class="odd-val">{{ fmt(m['iy_2']) }}</div>
-                    </div>
+                    {% endfor %}
                 </div>
             </div>
         </div>
@@ -460,25 +521,63 @@ def index():
     filtre = request.args.get("filtre", "tumu")
     conn = get_db()
     toplam = conn.execute("SELECT COUNT(*) FROM maclar").fetchone()[0]
-    biten = conn.execute("SELECT COUNT(*) FROM maclar WHERE durum='Bitti'").fetchone()[0]
-    ust_gelen = conn.execute("SELECT COUNT(*) FROM maclar WHERE durum='Bitti' AND kazanan_au='Üst'").fetchone()[0]
-    kg_gelen = conn.execute("SELECT COUNT(*) FROM maclar WHERE durum='Bitti' AND kazanan_kg='Var'").fetchone()[0]
+    biten_rows = conn.execute("SELECT * FROM maclar WHERE durum='Bitti'").fetchall()
+    biten = len(biten_rows)
 
+    ust_gelen = sum(1 for r in biten_rows if r["kazanan_au"] == "Üst")
     ust_yuzde = round((ust_gelen / biten) * 100) if biten > 0 else 0
-    kg_yuzde = round((kg_gelen / biten) * 100) if biten > 0 else 0
+
+    yuksek_olasilik = gecmis_analiz_yap(biten_rows)
 
     if filtre == "bitti":
-        maclar = conn.execute("SELECT * FROM maclar WHERE durum='Bitti' ORDER BY mac_zamani DESC").fetchall()
-    elif filtre == "bekliyor":
-        maclar = conn.execute("SELECT * FROM maclar WHERE durum='Bekliyor' ORDER BY mac_zamani ASC").fetchall()
+        ham_maclar = conn.execute("SELECT * FROM maclar WHERE durum='Bitti' ORDER BY mac_zamani DESC").fetchall()
+    elif filtre in ("bekliyor", "tahmin"):
+        ham_maclar = conn.execute("SELECT * FROM maclar WHERE durum='Bekliyor' ORDER BY mac_zamani ASC").fetchall()
     else:
-        maclar = conn.execute("SELECT * FROM maclar ORDER BY durum ASC, mac_zamani ASC").fetchall()
+        ham_maclar = conn.execute("SELECT * FROM maclar ORDER BY durum ASC, mac_zamani ASC").fetchall()
+
+    mac_listesi = []
+    tahmin_sayisi = 0
+    alan_listesi = ["ms_1", "ms_0", "ms_2", "alt_25", "ust_25", "kg_var", "kg_yok", "iy_1", "iy_0", "iy_2"]
+
+    # Tüm bekleyen maçlar içindeki yüksek olasılıklı sayısını hesapla
+    tum_bekleyenler = conn.execute("SELECT * FROM maclar WHERE durum='Bekliyor'").fetchall()
+    for b in tum_bekleyenler:
+        for k in alan_listesi:
+            bnd = oran_bandi(b[k])
+            if bnd is not None and (k, bnd) in yuksek_olasilik:
+                tahmin_sayisi += 1
+                break
+
+    for r in ham_maclar:
+        tahminler = {}
+        max_yuzde = 0
+        if r["durum"] == "Bekliyor":
+            for k in alan_listesi:
+                bnd = oran_bandi(r[k])
+                if bnd is not None and (k, bnd) in yuksek_olasilik:
+                    yuzde, adet = yuksek_olasilik[(k, bnd)]
+                    tahminler[k] = (yuzde, adet)
+                    if yuzde > max_yuzde:
+                        max_yuzde = yuzde
+        is_hot = len(tahminler) > 0
+        if filtre == "tahmin" and not is_hot:
+            continue
+        mac_listesi.append({
+            "row": r,
+            "tahminler": tahminler,
+            "is_hot": is_hot,
+            "max_yuzde": max_yuzde
+        })
+
+    if filtre == "tahmin":
+        mac_listesi.sort(key=lambda x: x["max_yuzde"], reverse=True)
 
     conn.close()
     return render_template_string(
         HTML_TEMPLATE,
-        maclar=maclar, toplam=toplam, biten=biten,
-        ust_yuzde=ust_yuzde, kg_yuzde=kg_yuzde,
+        mac_listesi=mac_listesi, toplam=toplam, biten=biten,
+        tahmin_sayisi=tahmin_sayisi, ust_yuzde=ust_yuzde,
         filtre=filtre, fmt=fmt
     )
 
