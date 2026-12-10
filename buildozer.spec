@@ -5,7 +5,7 @@ package.domain = org.erdem
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,db
 version = 1.0
-requirements = python3,kivy==2.3.0,flask,jinja2,werkzeug,itsdangerous,click,blinker,markupsafe,requests,urllib3,certifi,charset-normalizer,idna,pyjnius
+requirements = python3==3.11.6,hostpython3==3.11.6,kivy==2.3.0,flask,jinja2,werkzeug,itsdangerous,click,blinker,markupsafe,requests,urllib3,certifi,charset-normalizer,idna,pyjnius
 orientation = portrait
 fullscreen = 0
 android.permissions = INTERNET,ACCESS_NETWORK_STATE

@@ -9,10 +9,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Python
+      - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: '3.11'
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
@@ -22,8 +22,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential git zip unzip autoconf libtool pkg-config zlib1g-dev libncurses5-dev libncursesw5-dev libtinfo5 cmake libffi-dev libssl-dev automake aidl
-          pip install --upgrade pip
-          pip install buildozer cython==0.29.36 virtualenv
+          python -m pip install --upgrade pip
+          python -m pip install buildozer cython==3.0.11 virtualenv
       - name: Pre-install Android SDK Build-Tools 34.0.0
         run: |
           mkdir -p ~/.buildozer/android/platform
@@ -36,7 +36,8 @@ jobs:
           yes | android-sdk/tools/bin/sdkmanager --sdk_root=$HOME/.buildozer/android/platform/android-sdk "platform-tools" "platforms;android-33" "build-tools;34.0.0"
       - name: Build with Buildozer
         run: |
-          yes | buildozer android debug
+          export PATH="$HOME/.local/bin:$PATH"
+          yes | buildozer android debug > build.log 2>&1 || (tail -n 60 build.log && exit 1)
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
