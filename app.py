@@ -1,0 +1,487 @@
+import os
+import sqlite3
+import requests
+from datetime import datetime, timedelta
+from flask import Flask, render_template_string, redirect, url_for, request
+
+app = Flask(__name__)
+
+# Android üzerinde kalıcı uygulama dizinini kullan
+BASE_DIR = os.environ.get("ANDROID_PRIVATE", os.path.abspath(os.path.dirname(__file__)))
+DB_PATH = os.path.join(BASE_DIR, "iddaa_analiz.db")
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+    "Accept": "application/json",
+    "Origin": "https://www.iddaa.com",
+    "Referer": "https://www.iddaa.com/"
+}
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    conn = get_db()
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS maclar (
+            iddaa_id INTEGER PRIMARY KEY,
+            bri INTEGER,
+            ev_sahibi TEXT,
+            deplasman TEXT,
+            mac_zamani INTEGER,
+            tarih_str TEXT,
+            ms_1 REAL, ms_0 REAL, ms_2 REAL,
+            alt_25 REAL, ust_25 REAL,
+            kg_var REAL, kg_yok REAL,
+            iy_1 REAL, iy_0 REAL, iy_2 REAL,
+            durum TEXT DEFAULT 'Bekliyor',
+            iy_skor TEXT,
+            ms_skor TEXT,
+            kazanan_ms TEXT,
+            kazanan_au TEXT,
+            kazanan_kg TEXT,
+            kazanan_iy TEXT
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+@app.route("/bulten-cek", methods=["POST"])
+def bulten_cek():
+    url = "https://sportsbookv2.iddaa.com/sportsbook/events?st=1&type=0&version=0"
+    try:
+        r = requests.get(url, headers=HEADERS, timeout=20).json()
+        events = r.get("data", {}).get("events", [])
+        conn = get_db()
+        for ev in events:
+            if ev.get("il") is True:
+                continue
+            iddaa_id = ev.get("i")
+            bri = ev.get("bri")
+            ev_sahibi = ev.get("hn", "")
+            deplasman = ev.get("an", "")
+            ts = ev.get("d", 0)
+            tarih_str = datetime.fromtimestamp(ts).strftime("%d.%m %H:%M") if ts else "-"
+
+            ms_1 = ms_0 = ms_2 = None
+            alt_25 = ust_25 = None
+            kg_var = kg_yok = None
+            iy_1 = iy_0 = iy_2 = None
+
+            for m in ev.get("m", []):
+                t = m.get("t")
+                st = m.get("st")
+                sov = str(m.get("sov"))
+                odds = {o.get("n"): o.get("odd") for o in m.get("o", [])}
+
+                if t == 1 and st == 1:
+                    ms_1, ms_0, ms_2 = odds.get("1"), odds.get("0"), odds.get("2")
+                elif t == 2 and st == 101 and sov == "2.5":
+                    alt_25, ust_25 = odds.get("Alt"), odds.get("Üst")
+                elif t == 2 and st == 89:
+                    kg_var, kg_yok = odds.get("Var"), odds.get("Yok")
+                elif t == 2 and st == 88:
+                    iy_1, iy_0, iy_2 = odds.get("1"), odds.get("0"), odds.get("2")
+
+            mevcut = conn.execute("SELECT iddaa_id FROM maclar WHERE iddaa_id = ?", (iddaa_id,)).fetchone()
+            if not mevcut and ms_1 is not None:
+                conn.execute("""
+                    INSERT INTO maclar (
+                        iddaa_id, bri, ev_sahibi, deplasman, mac_zamani, tarih_str,
+                        ms_1, ms_0, ms_2, alt_25, ust_25, kg_var, kg_yok, iy_1, iy_0, iy_2
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    iddaa_id, bri, ev_sahibi, deplasman, ts, tarih_str,
+                    ms_1, ms_0, ms_2, alt_25, ust_25, kg_var, kg_yok, iy_1, iy_0, iy_2
+                ))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print("Bülten hatası:", e)
+    return redirect(url_for("index"))
+
+def skorlari_ayikla(data):
+    mac_haritasi = {}
+    def tara(obj):
+        if isinstance(obj, dict):
+            if obj.get("_doctype") == "match" and "_id" in obj:
+                mac_haritasi[obj["_id"]] = obj
+            for v in obj.values():
+                tara(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                tara(item)
+    tara(data)
+    return mac_haritasi
+
+@app.route("/sonuc-guncelle", methods=["POST"])
+def sonuc_guncelle():
+    conn = get_db()
+    bekleyenler = conn.execute("SELECT * FROM maclar WHERE durum = 'Bekliyor' AND bri IS NOT NULL").fetchall()
+    if not bekleyenler:
+        conn.close()
+        return redirect(url_for("index"))
+
+    tum_maclar = {}
+    for gun_farki in [-2, -1, 0, 1]:
+        tarih = (datetime.now() + timedelta(days=gun_farki)).strftime("%Y-%m-%d")
+        url = f"https://stats.fn.sportradar.com/common/tr/Europe:Istanbul/gismo/sport_matches/1/{tarih}"
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=15).json()
+            tum_maclar.update(skorlari_ayikla(r))
+        except Exception as e:
+            print(f"Sonuç hatası ({tarih}):", e)
+
+    for row in bekleyenler:
+        m = tum_maclar.get(row["bri"])
+        if not m:
+            continue
+        if m.get("status", {}).get("_id") == 100:
+            res = m.get("result", {})
+            p1 = m.get("periods", {}).get("p1", {})
+            ft_h, ft_a = res.get("home"), res.get("away")
+            ht_h, ht_a = p1.get("home"), p1.get("away")
+
+            if ft_h is not None and ft_a is not None:
+                ms_skor = f"{ft_h}-{ft_a}"
+                iy_skor = f"{ht_h}-{ht_a}" if (ht_h is not None and ht_a is not None) else "-"
+                kazanan_ms = "1" if ft_h > ft_a else ("2" if ft_a > ft_h else "0")
+                kazanan_au = "Üst" if (ft_h + ft_a) > 2.5 else "Alt"
+                kazanan_kg = "Var" if (ft_h > 0 and ft_a > 0) else "Yok"
+                kazanan_iy = "-"
+                if ht_h is not None and ht_a is not None:
+                    kazanan_iy = "1" if ht_h > ht_a else ("2" if ht_a > ht_h else "0")
+
+                conn.execute("""
+                    UPDATE maclar SET
+                        durum = 'Bitti',
+                        iy_skor = ?, ms_skor = ?,
+                        kazanan_ms = ?, kazanan_au = ?, kazanan_kg = ?, kazanan_iy = ?
+                    WHERE iddaa_id = ?
+                """, (iy_skor, ms_skor, kazanan_ms, kazanan_au, kazanan_kg, kazanan_iy, row["iddaa_id"]))
+
+    conn.commit()
+    conn.close()
+    return redirect(url_for("index"))
+
+def fmt(val):
+    return f"{val:.2f}" if isinstance(val, (int, float)) else "-"
+
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>İddaa Oran & Sonuç Analizi</title>
+    <style>
+        * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            background-color: #eef1f5;
+            color: #1e293b;
+            margin: 0;
+            padding: 0 0 24px 0;
+        }
+        .topbar {
+            background-color: #006837;
+            color: #ffffff;
+            padding: 12px 14px;
+            position: sticky;
+            top: 0;
+            z-index: 100;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.2);
+        }
+        .topbar-title {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 10px;
+        }
+        .topbar-title h1 {
+            margin: 0;
+            font-size: 17px;
+            font-weight: 700;
+        }
+        .topbar-badge {
+            background: #facc15;
+            color: #0f172a;
+            font-size: 11px;
+            font-weight: 800;
+            padding: 3px 8px;
+            border-radius: 12px;
+        }
+        .action-row { display: flex; gap: 8px; }
+        .action-row form { flex: 1; margin: 0; }
+        .btn {
+            width: 100%;
+            padding: 11px 8px;
+            border: none;
+            border-radius: 6px;
+            font-size: 13px;
+            font-weight: 700;
+            cursor: pointer;
+        }
+        .btn-bulten { background-color: #ffffff; color: #006837; }
+        .btn-sonuc { background-color: #facc15; color: #0f172a; }
+        .subbar {
+            background-color: #004d29;
+            display: flex;
+            padding: 6px 10px;
+            gap: 6px;
+        }
+        .subbar a {
+            flex: 1;
+            text-align: center;
+            text-decoration: none;
+            color: #cbd5e1;
+            font-size: 12px;
+            font-weight: 600;
+            padding: 6px 4px;
+            border-radius: 5px;
+        }
+        .subbar a.active {
+            background-color: #006837;
+            color: #facc15;
+            border-bottom: 2px solid #facc15;
+        }
+        .summary-bar {
+            display: flex;
+            background: #ffffff;
+            margin: 8px 10px;
+            border-radius: 8px;
+            border: 1px solid #cbd5e1;
+            overflow: hidden;
+        }
+        .sum-item {
+            flex: 1;
+            text-align: center;
+            padding: 8px 4px;
+            border-right: 1px solid #e2e8f0;
+        }
+        .sum-item:last-child { border-right: none; }
+        .sum-num { font-size: 15px; font-weight: 800; color: #006837; }
+        .sum-lbl { font-size: 10px; color: #64748b; font-weight: 600; text-transform: uppercase; }
+        .match-card {
+            background-color: #ffffff;
+            margin: 8px 10px;
+            border-radius: 8px;
+            border: 1px solid #cbd5e1;
+            box-shadow: 0 1px 2px rgba(0,0,0,0.05);
+            overflow: hidden;
+        }
+        .match-header {
+            background-color: #f8fafc;
+            padding: 6px 10px;
+            border-bottom: 1px solid #e2e8f0;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 11px;
+            color: #475569;
+            font-weight: 600;
+        }
+        .match-body { padding: 8px 10px; }
+        .teams-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 8px;
+        }
+        .team-names { font-size: 14px; font-weight: 700; color: #0f172a; line-height: 1.35; }
+        .score-box { text-align: right; min-width: 78px; }
+        .score-ms {
+            display: inline-block;
+            background-color: #16a34a;
+            color: #ffffff;
+            font-weight: 800;
+            font-size: 13px;
+            padding: 3px 8px;
+            border-radius: 5px;
+        }
+        .score-iy { display: block; font-size: 10px; color: #64748b; font-weight: 700; margin-top: 2px; }
+        .score-pending {
+            display: inline-block;
+            background-color: #e2e8f0;
+            color: #475569;
+            font-size: 11px;
+            font-weight: 700;
+            padding: 4px 8px;
+            border-radius: 5px;
+        }
+        .odds-section { display: flex; flex-direction: column; gap: 6px; }
+        .odds-row { display: flex; gap: 5px; }
+        .odd-box {
+            flex: 1;
+            border: 1px solid #cbd5e1;
+            border-radius: 5px;
+            overflow: hidden;
+            text-align: center;
+            background-color: #ffffff;
+        }
+        .odd-lbl {
+            background-color: #e2e8f0;
+            color: #334155;
+            font-size: 10px;
+            font-weight: 700;
+            padding: 2px 0;
+        }
+        .odd-val { color: #0f172a; font-size: 13px; font-weight: 800; padding: 4px 0; }
+        .odd-box.won {
+            border-color: #15803d;
+            background-color: #16a34a;
+            box-shadow: 0 1px 3px rgba(22, 163, 74, 0.35);
+        }
+        .odd-box.won .odd-lbl { background-color: #15803d; color: #dcfce7; }
+        .odd-box.won .odd-val { background-color: #16a34a; color: #ffffff; }
+    </style>
+</head>
+<body>
+    <div class="topbar">
+        <div class="topbar-title">
+            <h1>⚽ İddaa Oran & Sonuç Analizi</h1>
+            <span class="topbar-badge">{{ biten }}/{{ toplam }} Bitti</span>
+        </div>
+        <div class="action-row">
+            <form action="/bulten-cek" method="post">
+                <button type="submit" class="btn btn-bulten">📥 1. Bülteni Kaydet</button>
+            </form>
+            <form action="/sonuc-guncelle" method="post">
+                <button type="submit" class="btn btn-sonuc">✅ 2. Sonuçları Çek</button>
+            </form>
+        </div>
+    </div>
+
+    <div class="subbar">
+        <a href="/?filtre=tumu" class="{{ 'active' if filtre=='tumu' else '' }}">TÜMÜ ({{ toplam }})</a>
+        <a href="/?filtre=bitti" class="{{ 'active' if filtre=='bitti' else '' }}">BİTENLER ({{ biten }})</a>
+        <a href="/?filtre=bekliyor" class="{{ 'active' if filtre=='bekliyor' else '' }}">BEKLEYENLER ({{ toplam - biten }})</a>
+    </div>
+
+    <div class="summary-bar">
+        <div class="sum-item">
+            <div class="sum-num">{{ toplam }}</div>
+            <div class="sum-lbl">Kayıtlı Maç</div>
+        </div>
+        <div class="sum-item">
+            <div class="sum-num" style="color:#16a34a;">{{ biten }}</div>
+            <div class="sum-lbl">Sonuçlanan</div>
+        </div>
+        <div class="sum-item">
+            <div class="sum-num" style="color:#0284c7;">%{{ ust_yuzde }}</div>
+            <div class="sum-lbl">2.5 Üst</div>
+        </div>
+        <div class="sum-item">
+            <div class="sum-num" style="color:#d97706;">%{{ kg_yuzde }}</div>
+            <div class="sum-lbl">KG Var</div>
+        </div>
+    </div>
+
+    {% for m in maclar %}
+    <div class="match-card">
+        <div class="match-header">
+            <span>🕒 {{ m['tarih_str'] }} • Kod: {{ m['iddaa_id'] }}</span>
+            <span>{{ 'SONUÇLANDI' if m['durum']=='Bitti' else 'BÜLTEN' }}</span>
+        </div>
+        <div class="match-body">
+            <div class="teams-row">
+                <div class="team-names">
+                    <div>{{ m['ev_sahibi'] }}</div>
+                    <div>{{ m['deplasman'] }}</div>
+                </div>
+                <div class="score-box">
+                    {% if m['durum'] == 'Bitti' %}
+                        <span class="score-ms">MS {{ m['ms_skor'] }}</span>
+                        <span class="score-iy">İY {{ m['iy_skor'] }}</span>
+                    {% else %}
+                        <span class="score-pending">Bekliyor</span>
+                    {% endif %}
+                </div>
+            </div>
+
+            <div class="odds-section">
+                <div class="odds-row">
+                    <div class="odd-box {{ 'won' if m['kazanan_ms']=='1' else '' }}">
+                        <div class="odd-lbl">1</div>
+                        <div class="odd-val">{{ fmt(m['ms_1']) }}</div>
+                    </div>
+                    <div class="odd-box {{ 'won' if m['kazanan_ms']=='0' else '' }}">
+                        <div class="odd-lbl">0</div>
+                        <div class="odd-val">{{ fmt(m['ms_0']) }}</div>
+                    </div>
+                    <div class="odd-box {{ 'won' if m['kazanan_ms']=='2' else '' }}">
+                        <div class="odd-lbl">2</div>
+                        <div class="odd-val">{{ fmt(m['ms_2']) }}</div>
+                    </div>
+                    <div class="odd-box {{ 'won' if m['kazanan_au']=='Alt' else '' }}">
+                        <div class="odd-lbl">Alt 2.5</div>
+                        <div class="odd-val">{{ fmt(m['alt_25']) }}</div>
+                    </div>
+                    <div class="odd-box {{ 'won' if m['kazanan_au']=='Üst' else '' }}">
+                        <div class="odd-lbl">Üst 2.5</div>
+                        <div class="odd-val">{{ fmt(m['ust_25']) }}</div>
+                    </div>
+                </div>
+
+                <div class="odds-row">
+                    <div class="odd-box {{ 'won' if m['kazanan_kg']=='Var' else '' }}">
+                        <div class="odd-lbl">KG Var</div>
+                        <div class="odd-val">{{ fmt(m['kg_var']) }}</div>
+                    </div>
+                    <div class="odd-box {{ 'won' if m['kazanan_kg']=='Yok' else '' }}">
+                        <div class="odd-lbl">KG Yok</div>
+                        <div class="odd-val">{{ fmt(m['kg_yok']) }}</div>
+                    </div>
+                    <div class="odd-box {{ 'won' if m['kazanan_iy']=='1' else '' }}">
+                        <div class="odd-lbl">İY 1</div>
+                        <div class="odd-val">{{ fmt(m['iy_1']) }}</div>
+                    </div>
+                    <div class="odd-box {{ 'won' if m['kazanan_iy']=='0' else '' }}">
+                        <div class="odd-lbl">İY 0</div>
+                        <div class="odd-val">{{ fmt(m['iy_0']) }}</div>
+                    </div>
+                    <div class="odd-box {{ 'won' if m['kazanan_iy']=='2' else '' }}">
+                        <div class="odd-lbl">İY 2</div>
+                        <div class="odd-val">{{ fmt(m['iy_2']) }}</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+    {% endfor %}
+</body>
+</html>
+"""
+
+@app.route("/")
+def index():
+    filtre = request.args.get("filtre", "tumu")
+    conn = get_db()
+    toplam = conn.execute("SELECT COUNT(*) FROM maclar").fetchone()[0]
+    biten = conn.execute("SELECT COUNT(*) FROM maclar WHERE durum='Bitti'").fetchone()[0]
+    ust_gelen = conn.execute("SELECT COUNT(*) FROM maclar WHERE durum='Bitti' AND kazanan_au='Üst'").fetchone()[0]
+    kg_gelen = conn.execute("SELECT COUNT(*) FROM maclar WHERE durum='Bitti' AND kazanan_kg='Var'").fetchone()[0]
+
+    ust_yuzde = round((ust_gelen / biten) * 100) if biten > 0 else 0
+    kg_yuzde = round((kg_gelen / biten) * 100) if biten > 0 else 0
+
+    if filtre == "bitti":
+        maclar = conn.execute("SELECT * FROM maclar WHERE durum='Bitti' ORDER BY mac_zamani DESC").fetchall()
+    elif filtre == "bekliyor":
+        maclar = conn.execute("SELECT * FROM maclar WHERE durum='Bekliyor' ORDER BY mac_zamani ASC").fetchall()
+    else:
+        maclar = conn.execute("SELECT * FROM maclar ORDER BY durum ASC, mac_zamani ASC").fetchall()
+
+    conn.close()
+    return render_template_string(
+        HTML_TEMPLATE,
+        maclar=maclar, toplam=toplam, biten=biten,
+        ust_yuzde=ust_yuzde, kg_yuzde=kg_yuzde,
+        filtre=filtre, fmt=fmt
+    )
+
+def start_server():
+    init_db()
+    app.run(host="127.0.0.1", port=5000, threaded=True, use_reloader=False)
