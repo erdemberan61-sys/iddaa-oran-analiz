@@ -2,7 +2,7 @@ import os
 import sqlite3
 import requests
 from datetime import datetime, timedelta
-from flask import Flask, render_template_string, redirect, url_for, request
+from flask import Flask, render_template_string, jsonify, request
 
 app = Flask(__name__)
 
@@ -17,7 +17,7 @@ HEADERS = {
 }
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -47,13 +47,14 @@ def init_db():
     conn.commit()
     conn.close()
 
-@app.route("/bulten-cek", methods=["POST"])
+@app.route("/bulten-cek", methods=["POST", "GET"])
 def bulten_cek():
     url = "https://sportsbookv2.iddaa.com/sportsbook/events?st=1&type=0&version=0"
     try:
         r = requests.get(url, headers=HEADERS, timeout=20).json()
         events = r.get("data", {}).get("events", [])
         conn = get_db()
+        eklenen = 0
         for ev in events:
             if ev.get("il") is True:
                 continue
@@ -95,11 +96,12 @@ def bulten_cek():
                     iddaa_id, bri, ev_sahibi, deplasman, ts, tarih_str,
                     ms_1, ms_0, ms_2, alt_25, ust_25, kg_var, kg_yok, iy_1, iy_0, iy_2
                 ))
+                eklenen += 1
         conn.commit()
         conn.close()
+        return jsonify({"ok": True, "eklenen": eklenen})
     except Exception as e:
-        print("Bülten hatası:", e)
-    return redirect(url_for("index"))
+        return jsonify({"ok": False, "hata": str(e)})
 
 def skorlari_ayikla(data):
     mac_haritasi = {}
@@ -115,13 +117,13 @@ def skorlari_ayikla(data):
     tara(data)
     return mac_haritasi
 
-@app.route("/sonuc-guncelle", methods=["POST"])
+@app.route("/sonuc-guncelle", methods=["POST", "GET"])
 def sonuc_guncelle():
     conn = get_db()
     bekleyenler = conn.execute("SELECT * FROM maclar WHERE durum = 'Bekliyor' AND bri IS NOT NULL").fetchall()
     if not bekleyenler:
         conn.close()
-        return redirect(url_for("index"))
+        return jsonify({"ok": True, "guncellenen": 0})
 
     tum_maclar = {}
     for gun_farki in [-2, -1, 0, 1]:
@@ -133,6 +135,7 @@ def sonuc_guncelle():
         except Exception as e:
             print(f"Sonuç hatası ({tarih}):", e)
 
+    guncellenen = 0
     for row in bekleyenler:
         m = tum_maclar.get(row["bri"])
         if not m:
@@ -160,10 +163,11 @@ def sonuc_guncelle():
                         kazanan_ms = ?, kazanan_au = ?, kazanan_kg = ?, kazanan_iy = ?
                     WHERE iddaa_id = ?
                 """, (iy_skor, ms_skor, kazanan_ms, kazanan_au, kazanan_kg, kazanan_iy, row["iddaa_id"]))
+                guncellenen += 1
 
     conn.commit()
     conn.close()
-    return redirect(url_for("index"))
+    return jsonify({"ok": True, "guncellenen": guncellenen})
 
 def oran_bandi(val):
     if not isinstance(val, (int, float)) or val <= 1.0:
@@ -171,7 +175,6 @@ def oran_bandi(val):
     return round(int(val * 10) / 10.0, 1)
 
 def gecmis_analiz_yap(biten_maclar):
-    """Biten maçlardaki oran bantlarının gerçekleşme yüzdesini hesaplar."""
     istatistik = {}
     alanlar = [
         ("ms_1", "kazanan_ms", "1"),
@@ -249,9 +252,8 @@ HTML_TEMPLATE = """
             border-radius: 12px;
         }
         .action-row { display: flex; gap: 8px; }
-        .action-row form { flex: 1; margin: 0; }
         .btn {
-            width: 100%;
+            flex: 1;
             padding: 11px 8px;
             border: none;
             border-radius: 6px;
@@ -259,6 +261,7 @@ HTML_TEMPLATE = """
             font-weight: 700;
             cursor: pointer;
         }
+        .btn:disabled { opacity: 0.6; }
         .btn-bulten { background-color: #ffffff; color: #006837; }
         .btn-sonuc { background-color: #facc15; color: #0f172a; }
         .subbar {
@@ -393,20 +396,10 @@ HTML_TEMPLATE = """
             font-weight: 800;
             padding-bottom: 2px;
         }
-        /* GELEN SONUÇ: YEŞİL */
-        .odd-box.won {
-            border-color: #15803d;
-            background-color: #16a34a;
-        }
+        .odd-box.won { border-color: #15803d; background-color: #16a34a; }
         .odd-box.won .odd-lbl { background-color: #15803d; color: #dcfce7; }
         .odd-box.won .odd-val { background-color: #16a34a; color: #ffffff; }
-
-        /* YÜKSEK TUTMA OLASILIĞI: KIRMIZI */
-        .odd-box.hot {
-            border-color: #b91c1c;
-            background-color: #dc2626;
-            box-shadow: 0 1px 4px rgba(220, 38, 38, 0.4);
-        }
+        .odd-box.hot { border-color: #b91c1c; background-color: #dc2626; box-shadow: 0 1px 4px rgba(220, 38, 38, 0.4); }
         .odd-box.hot .odd-lbl { background-color: #b91c1c; color: #fee2e2; }
         .odd-box.hot .odd-val { background-color: #dc2626; color: #ffffff; }
         .odd-box.hot .odd-prob { background-color: #dc2626; color: #fef08a; }
@@ -419,12 +412,8 @@ HTML_TEMPLATE = """
             <span class="topbar-badge">{{ biten }}/{{ toplam }} Bitti</span>
         </div>
         <div class="action-row">
-            <form action="/bulten-cek" method="post">
-                <button type="submit" class="btn btn-bulten">📥 1. Bülteni Kaydet</button>
-            </form>
-            <form action="/sonuc-guncelle" method="post">
-                <button type="submit" class="btn btn-sonuc">✅ 2. Sonuçları Çek</button>
-            </form>
+            <button id="btnBulten" type="button" class="btn btn-bulten" onclick="islemYap('/bulten-cek', 'btnBulten', '📥 1. Bülteni Kaydet')">📥 1. Bülteni Kaydet</button>
+            <button id="btnSonuc" type="button" class="btn btn-sonuc" onclick="islemYap('/sonuc-guncelle', 'btnSonuc', '✅ 2. Sonuçları Çek')">✅ 2. Sonuçları Çek</button>
         </div>
     </div>
 
@@ -512,6 +501,28 @@ HTML_TEMPLATE = """
         </div>
     </div>
     {% endfor %}
+
+    <script>
+        function islemYap(endpoint, btnId, orijinalMetin) {
+            const btn1 = document.getElementById('btnBulten');
+            const btn2 = document.getElementById('btnSonuc');
+            const aktifBtn = document.getElementById(btnId);
+            btn1.disabled = true;
+            btn2.disabled = true;
+            aktifBtn.innerText = '⏳ İşleniyor...';
+
+            fetch(endpoint + '?t=' + Date.now(), { method: 'POST' })
+                .then(r => r.json())
+                .then(() => {
+                    window.location.href = '/?filtre={{ filtre }}&r=' + Date.now();
+                })
+                .catch(() => {
+                    btn1.disabled = false;
+                    btn2.disabled = false;
+                    aktifBtn.innerText = orijinalMetin;
+                });
+        }
+    </script>
 </body>
 </html>
 """
@@ -540,7 +551,6 @@ def index():
     tahmin_sayisi = 0
     alan_listesi = ["ms_1", "ms_0", "ms_2", "alt_25", "ust_25", "kg_var", "kg_yok", "iy_1", "iy_0", "iy_2"]
 
-    # Tüm bekleyen maçlar içindeki yüksek olasılıklı sayısını hesapla
     tum_bekleyenler = conn.execute("SELECT * FROM maclar WHERE durum='Bekliyor'").fetchall()
     for b in tum_bekleyenler:
         for k in alan_listesi:
