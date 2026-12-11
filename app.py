@@ -1,4 +1,5 @@
 import os
+import re
 import sqlite3
 import requests
 from datetime import datetime, timedelta
@@ -10,8 +11,8 @@ BASE_DIR = os.environ.get("ANDROID_PRIVATE", os.path.abspath(os.path.dirname(__f
 DB_PATH = os.path.join(BASE_DIR, "iddaa_analiz.db")
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
-    "Accept": "application/json",
+    "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
     "Origin": "https://www.iddaa.com",
     "Referer": "https://www.iddaa.com/"
 }
@@ -46,6 +47,14 @@ def init_db():
     """)
     conn.commit()
     conn.close()
+
+def norm_isim(ad):
+    if not ad:
+        return ""
+    ad = ad.lower().strip()
+    for ch in ["fc", "fk", "sk", "cf", "sc", "ac", "as", "cd", "ca", "club", "spor", ".", "-"]:
+        ad = ad.replace(ch, " ")
+    return re.sub(r"\s+", " ", ad).strip()
 
 @app.route("/bulten-cek", methods=["POST", "GET"])
 def bulten_cek():
@@ -99,75 +108,116 @@ def bulten_cek():
                 eklenen += 1
         conn.commit()
         conn.close()
-        return jsonify({"ok": True, "eklenen": eklenen})
+        return jsonify({"ok": True, "mesaj": f"{eklenen} yeni maç bültene eklendi."})
     except Exception as e:
-        return jsonify({"ok": False, "hata": str(e)})
+        return jsonify({"ok": False, "mesaj": f"Bülten hatası: {e}"})
 
-def skorlari_ayikla(data):
-    mac_haritasi = {}
+def skorlari_ayikla(data, by_id, by_name):
     def tara(obj):
         if isinstance(obj, dict):
             if obj.get("_doctype") == "match" and "_id" in obj:
-                mac_haritasi[obj["_id"]] = obj
+                by_id[obj["_id"]] = obj
+                teams = obj.get("teams", {})
+                h_name = norm_isim(teams.get("home", {}).get("name", ""))
+                a_name = norm_isim(teams.get("away", {}).get("name", ""))
+                if h_name and a_name:
+                    by_name[(h_name, a_name)] = obj
             for v in obj.values():
                 tara(v)
         elif isinstance(obj, list):
             for item in obj:
                 tara(item)
     tara(data)
-    return mac_haritasi
 
 @app.route("/sonuc-guncelle", methods=["POST", "GET"])
 def sonuc_guncelle():
     conn = get_db()
-    bekleyenler = conn.execute("SELECT * FROM maclar WHERE durum = 'Bekliyor' AND bri IS NOT NULL").fetchall()
+    bekleyenler = conn.execute("SELECT * FROM maclar WHERE durum = 'Bekliyor'").fetchall()
     if not bekleyenler:
         conn.close()
-        return jsonify({"ok": True, "guncellenen": 0})
+        return jsonify({"ok": True, "mesaj": "Bekleyen maç bulunmuyor."})
 
-    tum_maclar = {}
+    by_id = {}
+    by_name = {}
+    iddaa_sonuc = {}
+    kaynak_hatalari = []
+
+    # 1. Kaynak: İddaa resmi sonuçlanan/canlı bülten endpointleri
+    for ep in [
+        "https://sportsbookv2.iddaa.com/sportsbook/events?st=1&type=2&version=0",
+        "https://sportsbookv2.iddaa.com/sportsbook/events?st=1&type=1&version=0"
+    ]:
+        try:
+            resp = requests.get(ep, headers=HEADERS, timeout=15).json()
+            for ev in resp.get("data", {}).get("events", []):
+                eid = ev.get("i")
+                sc = ev.get("sc", {})
+                st_code = ev.get("s")
+                # st_code == 4 veya sc içinde FT varsa bitmiş maçtır
+                ft = sc.get("ft") or {}
+                ht = sc.get("ht") or {}
+                if eid and ("h" in ft and "a" in ft) and (st_code in [4, 5] or ev.get("il") is False):
+                    iddaa_sonuc[eid] = (ft.get("h"), ft.get("a"), ht.get("h"), ht.get("a"))
+        except Exception as e:
+            kaynak_hatalari.append(f"IddaaAPI:{e}")
+
+    # 2. Kaynak: Sportradar fikstür/sonuç servisi (iddaa ve common domainleri)
     for gun_farki in [-2, -1, 0, 1]:
         tarih = (datetime.now() + timedelta(days=gun_farki)).strftime("%Y-%m-%d")
-        url = f"https://stats.fn.sportradar.com/common/tr/Europe:Istanbul/gismo/sport_matches/1/{tarih}"
-        try:
-            r = requests.get(url, headers=HEADERS, timeout=15).json()
-            tum_maclar.update(skorlari_ayikla(r))
-        except Exception as e:
-            print(f"Sonuç hatası ({tarih}):", e)
+        for domain in ["iddaa", "common"]:
+            url = f"https://stats.fn.sportradar.com/{domain}/tr/Europe:Istanbul/gismo/sport_matches/1/{tarih}"
+            try:
+                r = requests.get(url, headers=HEADERS, timeout=15)
+                if r.status_code == 200:
+                    skorlari_ayikla(r.json(), by_id, by_name)
+                    break
+            except Exception as e:
+                kaynak_hatalari.append(f"SR({tarih}):{e}")
 
     guncellenen = 0
     for row in bekleyenler:
-        m = tum_maclar.get(row["bri"])
-        if not m:
-            continue
-        if m.get("status", {}).get("_id") == 100:
-            res = m.get("result", {})
-            p1 = m.get("periods", {}).get("p1", {})
-            ft_h, ft_a = res.get("home"), res.get("away")
-            ht_h, ht_a = p1.get("home"), p1.get("away")
+        ft_h = ft_a = ht_h = ht_a = None
 
-            if ft_h is not None and ft_a is not None:
-                ms_skor = f"{ft_h}-{ft_a}"
-                iy_skor = f"{ht_h}-{ht_a}" if (ht_h is not None and ht_a is not None) else "-"
-                kazanan_ms = "1" if ft_h > ft_a else ("2" if ft_a > ft_h else "0")
-                kazanan_au = "Üst" if (ft_h + ft_a) > 2.5 else "Alt"
-                kazanan_kg = "Var" if (ft_h > 0 and ft_a > 0) else "Yok"
-                kazanan_iy = "-"
-                if ht_h is not None and ht_a is not None:
-                    kazanan_iy = "1" if ht_h > ht_a else ("2" if ht_a > ht_h else "0")
+        # Önce İddaa ID ile kontrol et
+        if row["iddaa_id"] in iddaa_sonuc:
+            ft_h, ft_a, ht_h, ht_a = iddaa_sonuc[row["iddaa_id"]]
+        else:
+            # Sportradar BRI veya takım ismi ile kontrol et
+            m = by_id.get(row["bri"]) if row["bri"] else None
+            if not m:
+                key = (norm_isim(row["ev_sahibi"]), norm_isim(row["deplasman"]))
+                m = by_name.get(key)
+            if m and m.get("status", {}).get("_id") == 100:
+                res = m.get("result", {})
+                p1 = m.get("periods", {}).get("p1", {})
+                ft_h, ft_a = res.get("home"), res.get("away")
+                ht_h, ht_a = p1.get("home"), p1.get("away")
 
-                conn.execute("""
-                    UPDATE maclar SET
-                        durum = 'Bitti',
-                        iy_skor = ?, ms_skor = ?,
-                        kazanan_ms = ?, kazanan_au = ?, kazanan_kg = ?, kazanan_iy = ?
-                    WHERE iddaa_id = ?
-                """, (iy_skor, ms_skor, kazanan_ms, kazanan_au, kazanan_kg, kazanan_iy, row["iddaa_id"]))
-                guncellenen += 1
+        if ft_h is not None and ft_a is not None:
+            ms_skor = f"{ft_h}-{ft_a}"
+            iy_skor = f"{ht_h}-{ht_a}" if (ht_h is not None and ht_a is not None) else "-"
+            kazanan_ms = "1" if ft_h > ft_a else ("2" if ft_a > ft_h else "0")
+            kazanan_au = "Üst" if (ft_h + ft_a) > 2.5 else "Alt"
+            kazanan_kg = "Var" if (ft_h > 0 and ft_a > 0) else "Yok"
+            kazanan_iy = "-"
+            if ht_h is not None and ht_a is not None:
+                kazanan_iy = "1" if ht_h > ht_a else ("2" if ht_a > ht_h else "0")
+
+            conn.execute("""
+                UPDATE maclar SET
+                    durum = 'Bitti',
+                    iy_skor = ?, ms_skor = ?,
+                    kazanan_ms = ?, kazanan_au = ?, kazanan_kg = ?, kazanan_iy = ?
+                WHERE iddaa_id = ?
+            """, (iy_skor, ms_skor, kazanan_ms, kazanan_au, kazanan_kg, kazanan_iy, row["iddaa_id"]))
+            guncellenen += 1
 
     conn.commit()
     conn.close()
-    return jsonify({"ok": True, "guncellenen": guncellenen})
+    bilgi = f"{guncellenen} maç sonuçlandı. (Bulunan kaynak: {len(by_id) + len(iddaa_sonuc)} maç)"
+    if guncellenen == 0 and kaynak_hatalari:
+        bilgi += f" | Hata: {kaynak_hatalari[0]}"
+    return jsonify({"ok": True, "guncellenen": guncellenen, "mesaj": bilgi})
 
 def oran_bandi(val):
     if not isinstance(val, (int, float)) or val <= 1.0:
@@ -264,6 +314,15 @@ HTML_TEMPLATE = """
         .btn:disabled { opacity: 0.6; }
         .btn-bulten { background-color: #ffffff; color: #006837; }
         .btn-sonuc { background-color: #facc15; color: #0f172a; }
+        .status-toast {
+            display: none;
+            background: #0f172a;
+            color: #facc15;
+            font-size: 12px;
+            font-weight: 700;
+            padding: 8px 12px;
+            text-align: center;
+        }
         .subbar {
             background-color: #004d29;
             display: flex;
@@ -417,6 +476,8 @@ HTML_TEMPLATE = """
         </div>
     </div>
 
+    <div id="statusToast" class="status-toast"></div>
+
     <div class="subbar">
         <a href="/?filtre=tumu" class="{{ 'active' if filtre=='tumu' else '' }}">TÜMÜ ({{ toplam }})</a>
         <a href="/?filtre=tahmin" class="hot-tab {{ 'active' if filtre=='tahmin' else '' }}">🔥 TAHMİN ({{ tahmin_sayisi }})</a>
@@ -503,6 +564,16 @@ HTML_TEMPLATE = """
     {% endfor %}
 
     <script>
+        window.addEventListener('DOMContentLoaded', () => {
+            const msg = sessionStorage.getItem('sonMesaj');
+            if (msg) {
+                const toast = document.getElementById('statusToast');
+                toast.innerText = msg;
+                toast.style.display = 'block';
+                sessionStorage.removeItem('sonMesaj');
+            }
+        });
+
         function islemYap(endpoint, btnId, orijinalMetin) {
             const btn1 = document.getElementById('btnBulten');
             const btn2 = document.getElementById('btnSonuc');
@@ -513,13 +584,19 @@ HTML_TEMPLATE = """
 
             fetch(endpoint + '?t=' + Date.now(), { method: 'POST' })
                 .then(r => r.json())
-                .then(() => {
+                .then(data => {
+                    if (data.mesaj) {
+                        sessionStorage.setItem('sonMesaj', data.mesaj);
+                    }
                     window.location.href = '/?filtre={{ filtre }}&r=' + Date.now();
                 })
-                .catch(() => {
+                .catch(err => {
                     btn1.disabled = false;
                     btn2.disabled = false;
                     aktifBtn.innerText = orijinalMetin;
+                    const toast = document.getElementById('statusToast');
+                    toast.innerText = 'Bağlantı hatası: ' + err;
+                    toast.style.display = 'block';
                 });
         }
     </script>
