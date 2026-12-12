@@ -43,9 +43,15 @@ def init_db():
             kazanan_ms TEXT,
             kazanan_au TEXT,
             kazanan_kg TEXT,
-            kazanan_iy TEXT
+            kazanan_iy TEXT,
+            tahmin_kayit TEXT
         )
     """)
+    # Mevcut veritabanı tablolarına tahmin_kayit sütunu yoksa ekle
+    cols = [r["name"] for r in conn.execute("PRAGMA table_info(maclar)").fetchall()]
+    if "tahmin_kayit" not in cols:
+        conn.execute("ALTER TABLE maclar ADD COLUMN tahmin_kayit TEXT")
+
     su_an = int(time.time())
     conn.execute("""
         UPDATE maclar SET
@@ -92,6 +98,33 @@ def isim_eslesir_mi(iddaa_ad, dis_ad):
     s2 = set(n2.split())
     ortak = s1.intersection(s2)
     return len(ortak) >= 1 and any(len(k) >= 4 for k in ortak)
+
+def tahmin_str_coz(kayit_str):
+    """'ust_25:82,kg_var:75' -> {'ust_25': 82, 'kg_var': 75}"""
+    sonuc = {}
+    if not kayit_str:
+        return sonuc
+    for parca in kayit_str.split(","):
+        if ":" in parca:
+            k, y = parca.split(":", 1)
+            try:
+                sonuc[k.strip()] = int(y.strip())
+            except ValueError:
+                pass
+    return sonuc
+
+def tahmin_tuttu_mu(row, kod):
+    if kod == "ms_1": return row["kazanan_ms"] == "1"
+    if kod == "ms_0": return row["kazanan_ms"] == "0"
+    if kod == "ms_2": return row["kazanan_ms"] == "2"
+    if kod == "alt_25": return row["kazanan_au"] == "Alt"
+    if kod == "ust_25": return row["kazanan_au"] == "Üst"
+    if kod == "kg_var": return row["kazanan_kg"] == "Var"
+    if kod == "kg_yok": return row["kazanan_kg"] == "Yok"
+    if kod == "iy_1": return row["kazanan_iy"] == "1"
+    if kod == "iy_0": return row["kazanan_iy"] == "0"
+    if kod == "iy_2": return row["kazanan_iy"] == "2"
+    return False
 
 @app.route("/bulten-cek", methods=["POST", "GET"])
 def bulten_cek():
@@ -174,11 +207,10 @@ def sonuc_guncelle():
         conn.close()
         return jsonify({"ok": True, "mesaj": "Güncellenecek maç bulunmuyor."})
 
-    # (ev_ad, dep_ad, event_ts, ft_h, ft_a, ht_h, ht_a, oncelik)
     skor_havuzu = []
     hatalar = []
 
-    # 1. Kaynak: FotMob Günlük Maçlar (HT ve FT skorlarını doğrudan verir)
+    # 1. Kaynak: FotMob
     fotmob_headers = {
         "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
         "Accept": "application/json",
@@ -384,7 +416,6 @@ def gecmis_analiz_yap(biten_maclar):
 
     yuksek_olasilik = {}
     for anahtar, (toplam, tutan) in istatistik.items():
-        # En az 5 sonuçlanmış maç ve %70+ başarı eşiği
         if toplam >= 5:
             yuzde = round((tutan / toplam) * 100)
             if yuzde >= 70:
@@ -518,6 +549,13 @@ HTML_TEMPLATE = """
             border: 2px solid #dc2626;
             box-shadow: 0 2px 8px rgba(220, 38, 38, 0.25);
         }
+        .match-card.hit-card {
+            border: 2px solid #16a34a;
+            box-shadow: 0 2px 8px rgba(22, 163, 74, 0.25);
+        }
+        .match-card.miss-card {
+            border: 2px solid #991b1b;
+        }
         .match-header {
             background-color: #f8fafc;
             padding: 6px 10px;
@@ -527,12 +565,22 @@ HTML_TEMPLATE = """
             align-items: center;
             font-size: 11px;
             color: #475569;
-            font-weight: 600;
+            font-weight: 700;
         }
         .match-card.hot-card .match-header {
             background-color: #dc2626;
             color: #ffffff;
             border-bottom-color: #b91c1c;
+        }
+        .match-card.hit-card .match-header {
+            background-color: #15803d;
+            color: #ffffff;
+            border-bottom-color: #166534;
+        }
+        .match-card.miss-card .match-header {
+            background-color: #991b1b;
+            color: #ffffff;
+            border-bottom-color: #7f1d1d;
         }
         .match-body { padding: 8px 10px; }
         .teams-row {
@@ -598,10 +646,15 @@ HTML_TEMPLATE = """
         .odd-box.won { border-color: #15803d; background-color: #16a34a; }
         .odd-box.won .odd-lbl { background-color: #15803d; color: #dcfce7; }
         .odd-box.won .odd-val { background-color: #16a34a; color: #ffffff; }
+        .odd-box.won .odd-prob { background-color: #16a34a; color: #fef08a; }
         .odd-box.hot { border-color: #b91c1c; background-color: #dc2626; box-shadow: 0 1px 4px rgba(220, 38, 38, 0.4); }
         .odd-box.hot .odd-lbl { background-color: #b91c1c; color: #fee2e2; }
         .odd-box.hot .odd-val { background-color: #dc2626; color: #ffffff; }
         .odd-box.hot .odd-prob { background-color: #dc2626; color: #fef08a; }
+        .odd-box.missed { border: 2px solid #dc2626; background-color: #fef2f2; }
+        .odd-box.missed .odd-lbl { background-color: #dc2626; color: #ffffff; }
+        .odd-box.missed .odd-val { color: #991b1b; }
+        .odd-box.missed .odd-prob { color: #dc2626; }
     </style>
 </head>
 <body>
@@ -636,11 +689,13 @@ HTML_TEMPLATE = """
         </div>
         <div class="sum-item">
             <div class="sum-num" style="color:#dc2626;">{{ tahmin_sayisi }}</div>
-            <div class="sum-lbl">Yüksek Olasılık</div>
+            <div class="sum-lbl">Tahmin</div>
         </div>
         <div class="sum-item">
-            <div class="sum-num" style="color:#0284c7;">%{{ ust_yuzde }}</div>
-            <div class="sum-lbl">2.5 Üst</div>
+            <div class="sum-num" style="color:#0284c7;">
+                {% if toplam_tahmin_sonuc > 0 %}%{{ tahmin_basari_yuzde }} ({{ tutan_tahmin_sayisi }}/{{ toplam_tahmin_sonuc }}){% else %}-{% endif %}
+            </div>
+            <div class="sum-lbl">Tahmin Başarısı</div>
         </div>
     </div>
 
@@ -651,14 +706,10 @@ HTML_TEMPLATE = """
     {% for item in mac_listesi %}
     {% set m = item.row %}
     {% set p = item.tahminler %}
-    <div class="match-card {{ 'hot-card' if item.is_hot else '' }}">
+    <div class="match-card {{ item.card_class }}">
         <div class="match-header">
             <span>🕒 {{ m['tarih_str'] }} • Kod: {{ m['iddaa_id'] }}</span>
-            <span>
-                {% if m['durum']=='Bitti' %}SONUÇLANDI
-                {% elif item.is_hot %}🔥 YÜKSEK OLASILIK (%{{ item.max_yuzde }})
-                {% else %}BÜLTEN{% endif %}
-            </span>
+            <span>{{ item.header_badge }}</span>
         </div>
         <div class="match-body">
             <div class="teams-row">
@@ -682,11 +733,17 @@ HTML_TEMPLATE = """
                 <div class="odds-row">
                     {% for kod, lbl, kaz in [('ms_1','1','1'), ('ms_0','0','0'), ('ms_2','2','2'), ('alt_25','Alt 2.5','Alt'), ('ust_25','Üst 2.5','Üst')] %}
                     {% set kazan = (m['durum']=='Bitti' and ((kod.startswith('ms') and m['kazanan_ms']==kaz) or (kod.endswith('25') and m['kazanan_au']==kaz))) %}
-                    {% set sicak = (m['durum']=='Bekliyor' and kod in p) %}
-                    <div class="odd-box {{ 'won' if kazan else ('hot' if sicak else '') }}">
+                    {% set tahmin_edildi = (kod in p) %}
+                    {% set sicak = (m['durum']=='Bekliyor' and tahmin_edildi) %}
+                    {% set yatti = (m['durum']=='Bitti' and tahmin_edildi and not kazan) %}
+                    <div class="odd-box {{ 'won' if kazan else ('hot' if sicak else ('missed' if yatti else '')) }}">
                         <div class="odd-lbl">{{ lbl }}</div>
                         <div class="odd-val">{{ fmt(m[kod]) }}</div>
-                        {% if sicak %}<span class="odd-prob">%{{ p[kod][0] }}</span>{% endif %}
+                        {% if m['durum'] == 'Bitti' and tahmin_edildi %}
+                            <span class="odd-prob">{{ '✅ TUTTU' if kazan else '❌ YATTI' }} (%{{ p[kod] }})</span>
+                        {% elif sicak %}
+                            <span class="odd-prob">%{{ p[kod] }}</span>
+                        {% endif %}
                     </div>
                     {% endfor %}
                 </div>
@@ -694,11 +751,17 @@ HTML_TEMPLATE = """
                 <div class="odds-row">
                     {% for kod, lbl, kaz in [('kg_var','KG Var','Var'), ('kg_yok','KG Yok','Yok'), ('iy_1','İY 1','1'), ('iy_0','İY 0','0'), ('iy_2','İY 2','2')] %}
                     {% set kazan = (m['durum']=='Bitti' and ((kod.startswith('kg') and m['kazanan_kg']==kaz) or (kod.startswith('iy') and m['kazanan_iy']==kaz))) %}
-                    {% set sicak = (m['durum']=='Bekliyor' and kod in p) %}
-                    <div class="odd-box {{ 'won' if kazan else ('hot' if sicak else '') }}">
+                    {% set tahmin_edildi = (kod in p) %}
+                    {% set sicak = (m['durum']=='Bekliyor' and tahmin_edildi) %}
+                    {% set yatti = (m['durum']=='Bitti' and tahmin_edildi and not kazan) %}
+                    <div class="odd-box {{ 'won' if kazan else ('hot' if sicak else ('missed' if yatti else '')) }}">
                         <div class="odd-lbl">{{ lbl }}</div>
                         <div class="odd-val">{{ fmt(m[kod]) }}</div>
-                        {% if sicak %}<span class="odd-prob">%{{ p[kod][0] }}</span>{% endif %}
+                        {% if m['durum'] == 'Bitti' and tahmin_edildi %}
+                            <span class="odd-prob">{{ '✅ TUTTU' if kazan else '❌ YATTI' }} (%{{ p[kod] }})</span>
+                        {% elif sicak %}
+                            <span class="odd-prob">%{{ p[kod] }}</span>
+                        {% endif %}
                     </div>
                     {% endfor %}
                 </div>
@@ -785,54 +848,97 @@ def index():
     biten_rows = conn.execute("SELECT * FROM maclar WHERE durum='Bitti'").fetchall()
     biten = len(biten_rows)
 
-    ust_gelen = sum(1 for r in biten_rows if r["kazanan_au"] == "Üst")
-    ust_yuzde = round((ust_gelen / biten) * 100) if biten > 0 else 0
-
     yuksek_olasilik = gecmis_analiz_yap(biten_rows)
+    alan_listesi = ["ms_1", "ms_0", "ms_2", "alt_25", "ust_25", "kg_var", "kg_yok", "iy_1", "iy_0", "iy_2"]
+
+    # Henüz başlamamış maçlar için hesaplanan tahminleri veritabanına kalıcı mühürle
+    oynanabilir_bekleyenler = conn.execute("SELECT * FROM maclar WHERE durum='Bekliyor' AND mac_zamani > ?", (su_an,)).fetchall()
+    tahmin_sayisi = 0
+    guncellenecek_tahminler = []
+
+    for b in oynanabilir_bekleyenler:
+        bulunan_tahminler = []
+        for k in alan_listesi:
+            bnd = oran_bandi(b[k])
+            if bnd is not None and (k, bnd) in yuksek_olasilik:
+                yuzde, _ = yuksek_olasilik[(k, bnd)]
+                bulunan_tahminler.append(f"{k}:{yuzde}")
+        if bulunan_tahminler:
+            tahmin_sayisi += 1
+            yeni_str = ",".join(bulunan_tahminler)
+            if b["tahmin_kayit"] != yeni_str:
+                guncellenecek_tahminler.append((yeni_str, b["iddaa_id"]))
+
+    if guncellenecek_tahminler:
+        conn.executemany("UPDATE maclar SET tahmin_kayit = ? WHERE iddaa_id = ?", guncellenecek_tahminler)
+        conn.commit()
+
+    # Biten maçlardaki mühürlü tahminlerin genel başarı oranını hesapla
+    tutan_tahmin_sayisi = 0
+    toplam_tahmin_sonuc = 0
+    for br in biten_rows:
+        kayitli_t = tahmin_str_coz(br["tahmin_kayit"])
+        for kod in kayitli_t:
+            toplam_tahmin_sonuc += 1
+            if tahmin_tuttu_mu(br, kod):
+                tutan_tahmin_sayisi += 1
+
+    tahmin_basari_yuzde = round((tutan_tahmin_sayisi / toplam_tahmin_sonuc) * 100) if toplam_tahmin_sonuc > 0 else 0
 
     if filtre == "bitti":
         ham_maclar = conn.execute("SELECT * FROM maclar WHERE durum='Bitti' ORDER BY mac_zamani DESC LIMIT 300").fetchall()
     elif filtre == "bekliyor":
         ham_maclar = conn.execute("SELECT * FROM maclar WHERE durum='Bekliyor' ORDER BY mac_zamani ASC LIMIT 300").fetchall()
     elif filtre == "tahmin":
-        # Sadece henüz başlamamış (bahis oynanabilir) maçları getir
         ham_maclar = conn.execute("SELECT * FROM maclar WHERE durum='Bekliyor' AND mac_zamani > ? ORDER BY mac_zamani ASC", (su_an,)).fetchall()
     else:
         ham_maclar = conn.execute("SELECT * FROM maclar ORDER BY durum ASC, mac_zamani ASC LIMIT 300").fetchall()
 
     mac_listesi = []
-    tahmin_sayisi = 0
-    alan_listesi = ["ms_1", "ms_0", "ms_2", "alt_25", "ust_25", "kg_var", "kg_yok", "iy_1", "iy_0", "iy_2"]
-
-    # Yalnızca henüz başlamamış bekleyen maçlar arasından yüksek olasılık sayısını hesapla
-    oynanabilir_bekleyenler = conn.execute("SELECT * FROM maclar WHERE durum='Bekliyor' AND mac_zamani > ?", (su_an,)).fetchall()
-    for b in oynanabilir_bekleyenler:
-        for k in alan_listesi:
-            bnd = oran_bandi(b[k])
-            if bnd is not None and (k, bnd) in yuksek_olasilik:
-                tahmin_sayisi += 1
-                break
-
     for r in ham_maclar:
         tahminler = {}
         max_yuzde = 0
-        # Yalnızca henüz başlamamış maçlara kırmızı tahmin etiketi bas
+        card_class = ""
+        header_badge = "BÜLTEN"
+
         if r["durum"] == "Bekliyor" and (r["mac_zamani"] or 0) > su_an:
             for k in alan_listesi:
                 bnd = oran_bandi(r[k])
                 if bnd is not None and (k, bnd) in yuksek_olasilik:
-                    yuzde, adet = yuksek_olasilik[(k, bnd)]
-                    tahminler[k] = (yuzde, adet)
+                    yuzde, _ = yuksek_olasilik[(k, bnd)]
+                    tahminler[k] = yuzde
                     if yuzde > max_yuzde:
                         max_yuzde = yuzde
-        is_hot = len(tahminler) > 0
+            if tahminler:
+                card_class = "hot-card"
+                header_badge = f"🔥 YÜKSEK OLASILIK (%{max_yuzde})"
+        elif r["durum"] == "Bitti":
+            tahminler = tahmin_str_coz(r["tahmin_kayit"])
+            if tahminler:
+                tutanlar = sum(1 for kod in tahminler if tahmin_tuttu_mu(r, kod))
+                if tutanlar == len(tahminler):
+                    card_class = "hit-card"
+                    header_badge = f"🎯 TAHMİN TUTTU ({tutanlar}/{len(tahminler)})"
+                elif tutanlar > 0:
+                    card_class = "hit-card"
+                    header_badge = f"⚡ KISMİ TUTTU ({tutanlar}/{len(tahminler)})"
+                else:
+                    card_class = "miss-card"
+                    header_badge = f"❌ TAHMİN YATTI (0/{len(tahminler)})"
+            else:
+                header_badge = "SONUÇLANDI"
+
+        is_hot = (r["durum"] == "Bekliyor" and len(tahminler) > 0)
         if filtre == "tahmin" and not is_hot:
             continue
+
         mac_listesi.append({
             "row": r,
             "tahminler": tahminler,
             "is_hot": is_hot,
-            "max_yuzde": max_yuzde
+            "max_yuzde": max_yuzde,
+            "card_class": card_class,
+            "header_badge": header_badge
         })
 
     if filtre == "tahmin":
@@ -843,7 +949,10 @@ def index():
     return render_template_string(
         HTML_TEMPLATE,
         mac_listesi=mac_listesi, toplam=toplam, biten=biten,
-        tahmin_sayisi=tahmin_sayisi, ust_yuzde=ust_yuzde,
+        tahmin_sayisi=tahmin_sayisi,
+        tutan_tahmin_sayisi=tutan_tahmin_sayisi,
+        toplam_tahmin_sonuc=toplam_tahmin_sonuc,
+        tahmin_basari_yuzde=tahmin_basari_yuzde,
         filtre=filtre, fmt=fmt
     )
 
