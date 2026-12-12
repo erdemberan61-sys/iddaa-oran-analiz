@@ -4,6 +4,7 @@ package.name = iddaaorananaliz
 package.domain = org.erdem
 source.dir = .
 source.include_exts = py,png,jpg,kv,atlas,db
+icon.filename = %(source.dir)s/icon.png
 version = 1.0
 requirements = python3==3.11.6,hostpython3==3.11.6,kivy==2.3.0,flask,jinja2,werkzeug,itsdangerous,click,blinker,markupsafe,requests,urllib3,certifi,charset-normalizer,idna,pyjnius
 orientation = portrait
