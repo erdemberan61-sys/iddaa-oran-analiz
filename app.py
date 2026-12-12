@@ -165,7 +165,6 @@ def bulten_cek():
 def sonuc_guncelle():
     su_an = int(time.time())
     conn = get_db()
-    # Hem bekleyen süresi dolmuş maçları hem de İY skoru '-' kalmış biten maçları kontrol et
     hedefler = conn.execute(
         "SELECT * FROM maclar WHERE (durum = 'Bekliyor' AND mac_zamani <= ?) OR (durum = 'Bitti' AND (iy_skor IS NULL OR iy_skor = '-'))",
         (su_an - 6600,)
@@ -175,11 +174,58 @@ def sonuc_guncelle():
         conn.close()
         return jsonify({"ok": True, "mesaj": "Güncellenecek maç bulunmuyor."})
 
-    # (ev_ad, dep_ad, event_ts, ft_h, ft_a, ht_h, ht_a, kaynak_oncelik)
+    # (ev_ad, dep_ad, event_ts, ft_h, ft_a, ht_h, ht_a, oncelik)
     skor_havuzu = []
     hatalar = []
 
-    # 1. Öncelikli Kaynak: Sofascore (Hem İY hem MS skoru içerir)
+    # 1. Kaynak: FotMob Günlük Maçlar (HT ve FT skorlarını doğrudan verir)
+    fotmob_headers = {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+        "Accept": "application/json",
+        "Referer": "https://www.fotmob.com/"
+    }
+    for gun_farki in [-1, 0]:
+        tarih_fm = (datetime.now() + timedelta(days=gun_farki)).strftime("%Y%m%d")
+        url = f"https://www.fotmob.com/api/data/matches?date={tarih_fm}"
+        try:
+            r = requests.get(url, headers=fotmob_headers, timeout=15)
+            if r.status_code == 200:
+                for lig in r.json().get("leagues", []):
+                    for m in lig.get("matches", []):
+                        st = m.get("status", {})
+                        if not st.get("finished"):
+                            continue
+                        score_str = st.get("scoreStr", "")
+                        if "-" not in score_str:
+                            continue
+                        parcalar = [p.strip() for p in score_str.split("-")]
+                        if len(parcalar) != 2 or not parcalar[0].isdigit() or not parcalar[1].isdigit():
+                            continue
+                        ft_h, ft_a = int(parcalar[0]), int(parcalar[1])
+                        ht_h = ht_a = None
+                        ht_obj = st.get("halfTime") or {}
+                        ht_str = ht_obj.get("scoreStr", "") if isinstance(ht_obj, dict) else ""
+                        if "-" in ht_str:
+                            hp = [p.strip() for p in ht_str.split("-")]
+                            if len(hp) == 2 and hp[0].isdigit() and hp[1].isdigit():
+                                ht_h, ht_a = int(hp[0]), int(hp[1])
+                        h_ad = m.get("home", {}).get("name", "")
+                        a_ad = m.get("away", {}).get("name", "")
+                        h_long = m.get("home", {}).get("longName", "")
+                        a_long = m.get("away", {}).get("longName", "")
+                        ev_ts = None
+                        utc_t = st.get("utcTime", "")
+                        if utc_t:
+                            try:
+                                dt = datetime.strptime(utc_t[:16], "%Y-%m-%dT%H:%M").replace(tzinfo=timezone.utc)
+                                ev_ts = int(dt.timestamp())
+                            except Exception:
+                                pass
+                        skor_havuzu.append((f"{h_ad} {h_long}", f"{a_ad} {a_long}", ev_ts, ft_h, ft_a, ht_h, ht_a, 1))
+        except Exception as e:
+            hatalar.append(f"FotMob:{e}")
+
+    # 2. Kaynak: Sofascore
     sofa_headers = {
         "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
         "Accept": "*/*",
@@ -216,7 +262,7 @@ def sonuc_guncelle():
         except Exception as e:
             hatalar.append(f"Sofa:{e}")
 
-    # 2. Yedek Kaynak: ESPN (Sadece Sofascore'da bulunamayanlar için)
+    # 3. Yedek Kaynak: ESPN
     for gun_farki in [-1, 0]:
         tarih_str = (datetime.now() + timedelta(days=gun_farki)).strftime("%Y%m%d")
         url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={tarih_str}"
@@ -249,7 +295,6 @@ def sonuc_guncelle():
         except Exception as e:
             hatalar.append(f"ESPN:{e}")
 
-    # Sofascore kayıtları önce kontrol edilsin
     skor_havuzu.sort(key=lambda x: x[7])
 
     guncellenen = 0
@@ -339,7 +384,8 @@ def gecmis_analiz_yap(biten_maclar):
 
     yuksek_olasilik = {}
     for anahtar, (toplam, tutan) in istatistik.items():
-        if toplam >= 3:
+        # En az 5 sonuçlanmış maç ve %70+ başarı eşiği
+        if toplam >= 5:
             yuzde = round((tutan / toplam) * 100)
             if yuzde >= 70:
                 yuksek_olasilik[anahtar] = (yuzde, toplam)
@@ -671,7 +717,6 @@ HTML_TEMPLATE = """
                 sessionStorage.removeItem('sonMesaj');
             }
 
-            // Uygulamaya her girişte otomatik olarak 1 defa Bülteni Kaydet + Sonuçları Çek çalıştır
             if (!sessionStorage.getItem('otoSenkronTamam')) {
                 sessionStorage.setItem('otoSenkronTamam', '1');
                 otomatikAcilisSenkronu();
@@ -734,6 +779,7 @@ HTML_TEMPLATE = """
 @app.route("/")
 def index():
     filtre = request.args.get("filtre", "tumu")
+    su_an = int(time.time())
     conn = get_db()
     toplam = conn.execute("SELECT COUNT(*) FROM maclar").fetchone()[0]
     biten_rows = conn.execute("SELECT * FROM maclar WHERE durum='Bitti'").fetchall()
@@ -742,16 +788,15 @@ def index():
     ust_gelen = sum(1 for r in biten_rows if r["kazanan_au"] == "Üst")
     ust_yuzde = round((ust_gelen / biten) * 100) if biten > 0 else 0
 
-    # Analiz her zaman veritabanındaki TÜM biten maçlar üzerinden yapılır
     yuksek_olasilik = gecmis_analiz_yap(biten_rows)
 
-    # Ekrana çizilecek listeler hız için en fazla 300 maç ile sınırlandırılır
     if filtre == "bitti":
         ham_maclar = conn.execute("SELECT * FROM maclar WHERE durum='Bitti' ORDER BY mac_zamani DESC LIMIT 300").fetchall()
     elif filtre == "bekliyor":
         ham_maclar = conn.execute("SELECT * FROM maclar WHERE durum='Bekliyor' ORDER BY mac_zamani ASC LIMIT 300").fetchall()
     elif filtre == "tahmin":
-        ham_maclar = conn.execute("SELECT * FROM maclar WHERE durum='Bekliyor' ORDER BY mac_zamani ASC").fetchall()
+        # Sadece henüz başlamamış (bahis oynanabilir) maçları getir
+        ham_maclar = conn.execute("SELECT * FROM maclar WHERE durum='Bekliyor' AND mac_zamani > ? ORDER BY mac_zamani ASC", (su_an,)).fetchall()
     else:
         ham_maclar = conn.execute("SELECT * FROM maclar ORDER BY durum ASC, mac_zamani ASC LIMIT 300").fetchall()
 
@@ -759,8 +804,9 @@ def index():
     tahmin_sayisi = 0
     alan_listesi = ["ms_1", "ms_0", "ms_2", "alt_25", "ust_25", "kg_var", "kg_yok", "iy_1", "iy_0", "iy_2"]
 
-    tum_bekleyenler = conn.execute("SELECT * FROM maclar WHERE durum='Bekliyor'").fetchall()
-    for b in tum_bekleyenler:
+    # Yalnızca henüz başlamamış bekleyen maçlar arasından yüksek olasılık sayısını hesapla
+    oynanabilir_bekleyenler = conn.execute("SELECT * FROM maclar WHERE durum='Bekliyor' AND mac_zamani > ?", (su_an,)).fetchall()
+    for b in oynanabilir_bekleyenler:
         for k in alan_listesi:
             bnd = oran_bandi(b[k])
             if bnd is not None and (k, bnd) in yuksek_olasilik:
@@ -770,7 +816,8 @@ def index():
     for r in ham_maclar:
         tahminler = {}
         max_yuzde = 0
-        if r["durum"] == "Bekliyor":
+        # Yalnızca henüz başlamamış maçlara kırmızı tahmin etiketi bas
+        if r["durum"] == "Bekliyor" and (r["mac_zamani"] or 0) > su_an:
             for k in alan_listesi:
                 bnd = oran_bandi(r[k])
                 if bnd is not None and (k, bnd) in yuksek_olasilik:
