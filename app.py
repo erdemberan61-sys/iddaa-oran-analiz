@@ -49,15 +49,30 @@ def init_db():
     conn.commit()
     conn.close()
 
+STOP_WORDS = {"fc", "fk", "sk", "cf", "sc", "ac", "as", "cd", "ca", "club", "spor", "united", "utd", "city", "town", "athletic", "real", "sporting", "de", "la", "el", "al", "bc", "ik", "bk", "if", "sv", "vfb", "vfl", "tsv", "afc", "rc", "ud", "sd", "ad", "ca", "cs"}
+
 def norm_isim(ad):
     if not ad:
         return ""
     ad = ad.lower().strip()
-    for tr, en in [("ş","s"),("ğ","g"),("ü","u"),("ö","o"),("ç","c"),("ı","i")]:
+    for tr, en in [("ş","s"),("ğ","g"),("ü","u"),("ö","o"),("ç","c"),("ı","i"),("á","a"),("é","e"),("í","i"),("ó","o"),("ú","u"),("ñ","n")]:
         ad = ad.replace(tr, en)
-    for ch in ["fc", "fk", "sk", "cf", "sc", "ac", "as", "cd", "ca", "club", "spor", ".", "-"]:
-        ad = ad.replace(ch, " ")
-    return re.sub(r"\s+", " ", ad).strip()
+    ad = re.sub(r"\([^)]*\)", " ", ad)
+    ad = re.sub(r"[^a-z0-9\s]", " ", ad)
+    kelimeler = [k for k in ad.split() if k not in STOP_WORDS and len(k) > 1]
+    return " ".join(kelimeler)
+
+def isim_eslesir_mi(iddaa_ad, dis_ad):
+    n1 = norm_isim(iddaa_ad)
+    n2 = norm_isim(dis_ad)
+    if not n1 or not n2:
+        return False
+    if n1 == n2 or n1 in n2 or n2 in n1:
+        return True
+    s1 = set(n1.split())
+    s2 = set(n2.split())
+    ortak = s1.intersection(s2)
+    return len(ortak) >= 1 and any(len(k) >= 4 for k in ortak)
 
 @app.route("/bulten-cek", methods=["POST", "GET"])
 def bulten_cek():
@@ -66,7 +81,6 @@ def bulten_cek():
     eklenen = 0
     islendi = set()
 
-    # Hem maç öncesi (type=0) hem de başlamak üzere olan canlı bülten (type=1) taranır
     for ep in [
         "https://sportsbookv2.iddaa.com/sportsbook/events?st=1&type=0&version=0",
         "https://sportsbookv2.iddaa.com/sportsbook/events?st=1&type=1&version=0"
@@ -81,7 +95,6 @@ def bulten_cek():
                 islendi.add(iddaa_id)
 
                 ts = ev.get("d", 0)
-                # Tarama yapılan andan itibaren başlayacak (henüz başlamamış) tüm maçları al
                 if not ts or ts <= su_an:
                     continue
 
@@ -129,26 +142,6 @@ def bulten_cek():
     conn.close()
     return jsonify({"ok": True, "mesaj": f"{eklenen} yeni maç bültene eklendi."})
 
-def iddaa_skor_coz(ev):
-    sc = ev.get("sc") or {}
-    ft = sc.get("ft") or sc.get("fullTime") or {}
-    ht = sc.get("ht") or sc.get("halfTime") or {}
-
-    ft_h = ft.get("h") if "h" in ft else ft.get("home")
-    ft_a = ft.get("a") if "a" in ft else ft.get("away")
-    ht_h = ht.get("h") if "h" in ht else ht.get("home")
-    ht_a = ht.get("a") if "a" in ht else ht.get("away")
-
-    if ft_h is None and isinstance(ev.get("hs"), int) and isinstance(ev.get("as"), int):
-        ft_h, ft_a = ev.get("hs"), ev.get("as")
-
-    if ft_h is not None and ft_a is not None:
-        try:
-            return int(ft_h), int(ft_a), (int(ht_h) if ht_h is not None else None), (int(ht_a) if ht_a is not None else None)
-        except Exception:
-            return None
-    return None
-
 @app.route("/sonuc-guncelle", methods=["POST", "GET"])
 def sonuc_guncelle():
     conn = get_db()
@@ -157,31 +150,11 @@ def sonuc_guncelle():
         conn.close()
         return jsonify({"ok": True, "mesaj": "Bekleyen maç bulunmuyor."})
 
-    iddaa_by_id = {}
-    iddaa_by_name = {}
-    espn_by_name = {}
+    # (ev_ad, dep_ad, ft_h, ft_a, ht_h, ht_a) listesi
+    skor_havuzu = []
     hatalar = []
 
-    for ep in [
-        "https://sportsbookv2.iddaa.com/sportsbook/events?st=1&type=4&version=0",
-        "https://sportsbookv2.iddaa.com/sportsbook/events?st=1&type=2&version=0"
-    ]:
-        try:
-            resp = requests.get(ep, headers=HEADERS, timeout=20).json()
-            for ev in resp.get("data", {}).get("events", []):
-                skor = iddaa_skor_coz(ev)
-                if not skor:
-                    continue
-                eid = ev.get("i")
-                if eid:
-                    iddaa_by_id[eid] = skor
-                h_n = norm_isim(ev.get("hn", ""))
-                a_n = norm_isim(ev.get("an", ""))
-                if h_n and a_n:
-                    iddaa_by_name[(h_n, a_n)] = skor
-        except Exception as e:
-            hatalar.append(f"Iddaa:{e}")
-
+    # 1. Kaynak: ESPN Global Futbol Skorları (Son 3 gün)
     for gun_farki in [-2, -1, 0]:
         tarih_str = (datetime.now() + timedelta(days=gun_farki)).strftime("%Y%m%d")
         url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={tarih_str}"
@@ -196,22 +169,41 @@ def sonuc_guncelle():
                 home = next((c for c in comps if c.get("homeAway") == "home"), None)
                 away = next((c for c in comps if c.get("homeAway") == "away"), None)
                 if home and away and home.get("score") is not None and away.get("score") is not None:
-                    h_n = norm_isim(home.get("team", {}).get("displayName", ""))
-                    a_n = norm_isim(away.get("team", {}).get("displayName", ""))
-                    if h_n and a_n:
-                        espn_by_name[(h_n, a_n)] = (int(home["score"]), int(away["score"]), None, None)
+                    h_ad = home.get("team", {}).get("displayName", "")
+                    a_ad = away.get("team", {}).get("displayName", "")
+                    h_short = home.get("team", {}).get("shortDisplayName", "")
+                    a_short = away.get("team", {}).get("shortDisplayName", "")
+                    skor_havuzu.append((f"{h_ad} {h_short}", f"{a_ad} {a_short}", int(home["score"]), int(away["score"]), None, None))
         except Exception as e:
             hatalar.append(f"ESPN:{e}")
 
+    # 2. Kaynak: TheSportsDB (Güncel test anahtarı 123 ile son 3 gün)
+    for gun_farki in [-2, -1, 0]:
+        tarih_iso = (datetime.now() + timedelta(days=gun_farki)).strftime("%Y-%m-%d")
+        url = f"https://www.thesportsdb.com/api/v1/json/123/eventsday.php?d={tarih_iso}&s=Soccer"
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=15).json()
+            for ev in (r.get("events") or []):
+                hs = ev.get("intHomeScore")
+                aws = ev.get("intAwayScore")
+                if hs is not None and aws is not None and str(hs).isdigit() and str(aws).isdigit():
+                    skor_havuzu.append((ev.get("strHomeTeam", ""), ev.get("strAwayTeam", ""), int(hs), int(aws), None, None))
+        except Exception as e:
+            hatalar.append(f"TSDB:{e}")
+
     guncellenen = 0
     for row in bekleyenler:
-        skor = iddaa_by_id.get(row["iddaa_id"])
-        if not skor:
-            key = (norm_isim(row["ev_sahibi"]), norm_isim(row["deplasman"]))
-            skor = iddaa_by_name.get(key) or espn_by_name.get(key)
+        ev_ad = row["ev_sahibi"]
+        dep_ad = row["deplasman"]
+        bulunan = None
 
-        if skor:
-            ft_h, ft_a, ht_h, ht_a = skor
+        for h_havuz, a_havuz, ft_h, ft_a, ht_h, ht_a in skor_havuzu:
+            if isim_eslesir_mi(ev_ad, h_havuz) and isim_eslesir_mi(dep_ad, a_havuz):
+                bulunan = (ft_h, ft_a, ht_h, ht_a)
+                break
+
+        if bulunan:
+            ft_h, ft_a, ht_h, ht_a = bulunan
             ms_skor = f"{ft_h}-{ft_a}"
             iy_skor = f"{ht_h}-{ht_a}" if (ht_h is not None and ht_a is not None) else "-"
             kazanan_ms = "1" if ft_h > ft_a else ("2" if ft_a > ft_h else "0")
@@ -232,7 +224,7 @@ def sonuc_guncelle():
 
     conn.commit()
     conn.close()
-    bilgi = f"{guncellenen} maç sonuçlandı. (İddaa Sonuç Havuzu: {len(iddaa_by_id)}, ESPN: {len(espn_by_name)})"
+    bilgi = f"{guncellenen} maç sonuçlandı. (Taranan skor havuzu: {len(skor_havuzu)} maç)"
     if guncellenen == 0 and hatalar:
         bilgi += f" | Hata: {hatalar[0]}"
     return jsonify({"ok": True, "guncellenen": guncellenen, "mesaj": bilgi})
