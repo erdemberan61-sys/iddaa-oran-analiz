@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import sqlite3
 import requests
 from datetime import datetime, timedelta
@@ -60,62 +61,75 @@ def norm_isim(ad):
 
 @app.route("/bulten-cek", methods=["POST", "GET"])
 def bulten_cek():
-    url = "https://sportsbookv2.iddaa.com/sportsbook/events?st=1&type=0&version=0"
-    try:
-        r = requests.get(url, headers=HEADERS, timeout=20).json()
-        events = r.get("data", {}).get("events", [])
-        conn = get_db()
-        eklenen = 0
-        for ev in events:
-            if ev.get("il") is True:
-                continue
-            iddaa_id = ev.get("i")
-            bri = ev.get("bri")
-            ev_sahibi = ev.get("hn", "")
-            deplasman = ev.get("an", "")
-            ts = ev.get("d", 0)
-            tarih_str = datetime.fromtimestamp(ts).strftime("%d.%m %H:%M") if ts else "-"
+    su_an = int(time.time())
+    conn = get_db()
+    eklenen = 0
+    islendi = set()
 
-            ms_1 = ms_0 = ms_2 = None
-            alt_25 = ust_25 = None
-            kg_var = kg_yok = None
-            iy_1 = iy_0 = iy_2 = None
+    # Hem maç öncesi (type=0) hem de başlamak üzere olan canlı bülten (type=1) taranır
+    for ep in [
+        "https://sportsbookv2.iddaa.com/sportsbook/events?st=1&type=0&version=0",
+        "https://sportsbookv2.iddaa.com/sportsbook/events?st=1&type=1&version=0"
+    ]:
+        try:
+            r = requests.get(ep, headers=HEADERS, timeout=20).json()
+            events = r.get("data", {}).get("events", [])
+            for ev in events:
+                iddaa_id = ev.get("i")
+                if not iddaa_id or iddaa_id in islendi:
+                    continue
+                islendi.add(iddaa_id)
 
-            for m in ev.get("m", []):
-                t = m.get("t")
-                st = m.get("st")
-                sov = str(m.get("sov"))
-                odds = {o.get("n"): o.get("odd") for o in m.get("o", [])}
+                ts = ev.get("d", 0)
+                # Tarama yapılan andan itibaren başlayacak (henüz başlamamış) tüm maçları al
+                if not ts or ts <= su_an:
+                    continue
 
-                if t == 1 and st == 1:
-                    ms_1, ms_0, ms_2 = odds.get("1"), odds.get("0"), odds.get("2")
-                elif t == 2 and st == 101 and sov == "2.5":
-                    alt_25, ust_25 = odds.get("Alt"), odds.get("Üst")
-                elif t == 2 and st == 89:
-                    kg_var, kg_yok = odds.get("Var"), odds.get("Yok")
-                elif t == 2 and st == 88:
-                    iy_1, iy_0, iy_2 = odds.get("1"), odds.get("0"), odds.get("2")
+                bri = ev.get("bri")
+                ev_sahibi = ev.get("hn", "")
+                deplasman = ev.get("an", "")
+                tarih_str = datetime.fromtimestamp(ts).strftime("%d.%m %H:%M")
 
-            mevcut = conn.execute("SELECT iddaa_id FROM maclar WHERE iddaa_id = ?", (iddaa_id,)).fetchone()
-            if not mevcut and ms_1 is not None:
-                conn.execute("""
-                    INSERT INTO maclar (
-                        iddaa_id, bri, ev_sahibi, deplasman, mac_zamani, tarih_str,
+                ms_1 = ms_0 = ms_2 = None
+                alt_25 = ust_25 = None
+                kg_var = kg_yok = None
+                iy_1 = iy_0 = iy_2 = None
+
+                for m in ev.get("m", []):
+                    t = m.get("t")
+                    st = m.get("st")
+                    sov = str(m.get("sov"))
+                    odds = {o.get("n"): o.get("odd") for o in m.get("o", [])}
+
+                    if t == 1 and st == 1:
+                        ms_1, ms_0, ms_2 = odds.get("1"), odds.get("0"), odds.get("2")
+                    elif t == 2 and st == 101 and sov == "2.5":
+                        alt_25, ust_25 = odds.get("Alt"), odds.get("Üst")
+                    elif t == 2 and st == 89:
+                        kg_var, kg_yok = odds.get("Var"), odds.get("Yok")
+                    elif t == 2 and st == 88:
+                        iy_1, iy_0, iy_2 = odds.get("1"), odds.get("0"), odds.get("2")
+
+                mevcut = conn.execute("SELECT iddaa_id FROM maclar WHERE iddaa_id = ?", (iddaa_id,)).fetchone()
+                if not mevcut and ms_1 is not None:
+                    conn.execute("""
+                        INSERT INTO maclar (
+                            iddaa_id, bri, ev_sahibi, deplasman, mac_zamani, tarih_str,
+                            ms_1, ms_0, ms_2, alt_25, ust_25, kg_var, kg_yok, iy_1, iy_0, iy_2
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        iddaa_id, bri, ev_sahibi, deplasman, ts, tarih_str,
                         ms_1, ms_0, ms_2, alt_25, ust_25, kg_var, kg_yok, iy_1, iy_0, iy_2
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    iddaa_id, bri, ev_sahibi, deplasman, ts, tarih_str,
-                    ms_1, ms_0, ms_2, alt_25, ust_25, kg_var, kg_yok, iy_1, iy_0, iy_2
-                ))
-                eklenen += 1
-        conn.commit()
-        conn.close()
-        return jsonify({"ok": True, "mesaj": f"{eklenen} yeni maç bültene eklendi."})
-    except Exception as e:
-        return jsonify({"ok": False, "mesaj": f"Bülten hatası: {e}"})
+                    ))
+                    eklenen += 1
+        except Exception as e:
+            print("Bülten hatası:", e)
+
+    conn.commit()
+    conn.close()
+    return jsonify({"ok": True, "mesaj": f"{eklenen} yeni maç bültene eklendi."})
 
 def iddaa_skor_coz(ev):
-    """İddaa event nesnesinden maç sonu ve ilk yarı skorlarını ayıklar."""
     sc = ev.get("sc") or {}
     ft = sc.get("ft") or sc.get("fullTime") or {}
     ht = sc.get("ht") or sc.get("halfTime") or {}
@@ -148,7 +162,6 @@ def sonuc_guncelle():
     espn_by_name = {}
     hatalar = []
 
-    # 1. Kaynak: İddaa Sonuçlanan Maçlar (type=4 ve type=2)
     for ep in [
         "https://sportsbookv2.iddaa.com/sportsbook/events?st=1&type=4&version=0",
         "https://sportsbookv2.iddaa.com/sportsbook/events?st=1&type=2&version=0"
@@ -169,7 +182,6 @@ def sonuc_guncelle():
         except Exception as e:
             hatalar.append(f"Iddaa:{e}")
 
-    # 2. Yedek Kaynak: ESPN Global Futbol Skorları (Dün ve Bugün)
     for gun_farki in [-2, -1, 0]:
         tarih_str = (datetime.now() + timedelta(days=gun_farki)).strftime("%Y%m%d")
         url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={tarih_str}"
