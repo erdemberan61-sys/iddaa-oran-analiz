@@ -165,20 +165,21 @@ def bulten_cek():
 def sonuc_guncelle():
     su_an = int(time.time())
     conn = get_db()
-    bekleyenler = conn.execute(
-        "SELECT * FROM maclar WHERE durum = 'Bekliyor' AND mac_zamani <= ?",
+    # Hem bekleyen süresi dolmuş maçları hem de İY skoru '-' kalmış biten maçları kontrol et
+    hedefler = conn.execute(
+        "SELECT * FROM maclar WHERE (durum = 'Bekliyor' AND mac_zamani <= ?) OR (durum = 'Bitti' AND (iy_skor IS NULL OR iy_skor = '-'))",
         (su_an - 6600,)
     ).fetchall()
 
-    if not bekleyenler:
+    if not hedefler:
         conn.close()
-        return jsonify({"ok": True, "mesaj": "Henüz süresi dolan bekleyen maç yok."})
+        return jsonify({"ok": True, "mesaj": "Güncellenecek maç bulunmuyor."})
 
-    # (ev_ad, dep_ad, event_ts, ft_h, ft_a, ht_h, ht_a)
+    # (ev_ad, dep_ad, event_ts, ft_h, ft_a, ht_h, ht_a, kaynak_oncelik)
     skor_havuzu = []
     hatalar = []
 
-    # 1. Kaynak: Sofascore Tüm Dünya Ligleri (Alt ligler + Kadınlar + Kupalar dahil)
+    # 1. Öncelikli Kaynak: Sofascore (Hem İY hem MS skoru içerir)
     sofa_headers = {
         "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
         "Accept": "*/*",
@@ -191,8 +192,7 @@ def sonuc_guncelle():
             r = requests.get(url, headers=sofa_headers, timeout=15)
             if r.status_code == 200:
                 for ev in r.json().get("events", []):
-                    st_type = ev.get("status", {}).get("type", "")
-                    if st_type != "finished":
+                    if ev.get("status", {}).get("type", "") != "finished":
                         continue
                     h_score = ev.get("homeScore", {})
                     a_score = ev.get("awayScore", {})
@@ -203,12 +203,20 @@ def sonuc_guncelle():
                     if ft_h is not None and ft_a is not None:
                         h_ad = ev.get("homeTeam", {}).get("name", "")
                         a_ad = ev.get("awayTeam", {}).get("name", "")
+                        h_short = ev.get("homeTeam", {}).get("shortName", "")
+                        a_short = ev.get("awayTeam", {}).get("shortName", "")
                         ev_ts = ev.get("startTimestamp")
-                        skor_havuzu.append((h_ad, a_ad, ev_ts, int(ft_h), int(ft_a), (int(ht_h) if ht_h is not None else None), (int(ht_a) if ht_a is not None else None)))
+                        skor_havuzu.append((
+                            f"{h_ad} {h_short}", f"{a_ad} {a_short}", ev_ts,
+                            int(ft_h), int(ft_a),
+                            (int(ht_h) if ht_h is not None else None),
+                            (int(ht_a) if ht_a is not None else None),
+                            1
+                        ))
         except Exception as e:
             hatalar.append(f"Sofa:{e}")
 
-    # 2. Yedek Kaynak: ESPN Global Futbol Skorları
+    # 2. Yedek Kaynak: ESPN (Sadece Sofascore'da bulunamayanlar için)
     for gun_farki in [-1, 0]:
         tarih_str = (datetime.now() + timedelta(days=gun_farki)).strftime("%Y%m%d")
         url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={tarih_str}"
@@ -216,8 +224,7 @@ def sonuc_guncelle():
             r = requests.get(url, headers=HEADERS, timeout=15).json()
             for ev in r.get("events", []):
                 comp = (ev.get("competitions") or [{}])[0]
-                st_type = comp.get("status", {}).get("type", {})
-                if not st_type.get("completed"):
+                if not comp.get("status", {}).get("type", {}).get("completed"):
                     continue
                 ev_date_str = ev.get("date", "")
                 ev_ts = None
@@ -235,23 +242,31 @@ def sonuc_guncelle():
                     a_ad = away.get("team", {}).get("displayName", "")
                     h_short = home.get("team", {}).get("shortDisplayName", "")
                     a_short = away.get("team", {}).get("shortDisplayName", "")
-                    skor_havuzu.append((f"{h_ad} {h_short}", f"{a_ad} {a_short}", ev_ts, int(home["score"]), int(away["score"]), None, None))
+                    skor_havuzu.append((
+                        f"{h_ad} {h_short}", f"{a_ad} {a_short}", ev_ts,
+                        int(home["score"]), int(away["score"]), None, None, 2
+                    ))
         except Exception as e:
             hatalar.append(f"ESPN:{e}")
 
+    # Sofascore kayıtları önce kontrol edilsin
+    skor_havuzu.sort(key=lambda x: x[7])
+
     guncellenen = 0
-    for row in bekleyenler:
+    iy_tamamlanan = 0
+    for row in hedefler:
         ev_ad = row["ev_sahibi"]
         dep_ad = row["deplasman"]
         mac_ts = row["mac_zamani"] or 0
         bulunan = None
 
-        for h_havuz, a_havuz, ev_ts, ft_h, ft_a, ht_h, ht_a in skor_havuzu:
+        for h_havuz, a_havuz, ev_ts, ft_h, ft_a, ht_h, ht_a, _ in skor_havuzu:
             if ev_ts and mac_ts and abs(ev_ts - mac_ts) > 21600:
                 continue
             if isim_eslesir_mi(ev_ad, h_havuz) and isim_eslesir_mi(dep_ad, a_havuz):
                 bulunan = (ft_h, ft_a, ht_h, ht_a)
-                break
+                if ht_h is not None and ht_a is not None:
+                    break
 
         if bulunan:
             ft_h, ft_a, ht_h, ht_a = bulunan
@@ -264,19 +279,30 @@ def sonuc_guncelle():
             if ht_h is not None and ht_a is not None:
                 kazanan_iy = "1" if ht_h > ht_a else ("2" if ht_a > ht_h else "0")
 
-            conn.execute("""
-                UPDATE maclar SET
-                    durum = 'Bitti',
-                    iy_skor = ?, ms_skor = ?,
-                    kazanan_ms = ?, kazanan_au = ?, kazanan_kg = ?, kazanan_iy = ?
-                WHERE iddaa_id = ?
-            """, (iy_skor, ms_skor, kazanan_ms, kazanan_au, kazanan_kg, kazanan_iy, row["iddaa_id"]))
-            guncellenen += 1
+            if row["durum"] == "Bekliyor":
+                conn.execute("""
+                    UPDATE maclar SET
+                        durum = 'Bitti',
+                        iy_skor = ?, ms_skor = ?,
+                        kazanan_ms = ?, kazanan_au = ?, kazanan_kg = ?, kazanan_iy = ?
+                    WHERE iddaa_id = ?
+                """, (iy_skor, ms_skor, kazanan_ms, kazanan_au, kazanan_kg, kazanan_iy, row["iddaa_id"]))
+                guncellenen += 1
+            elif iy_skor != "-" and (not row["iy_skor"] or row["iy_skor"] == "-"):
+                conn.execute("""
+                    UPDATE maclar SET
+                        iy_skor = ?, kazanan_iy = ?
+                    WHERE iddaa_id = ?
+                """, (iy_skor, kazanan_iy, row["iddaa_id"]))
+                iy_tamamlanan += 1
 
     conn.commit()
     conn.close()
-    bilgi = f"{guncellenen} maç sonuçlandı. (Süresi dolan: {len(bekleyenler)}, Skor havuzu: {len(skor_havuzu)})"
-    if guncellenen == 0 and hatalar:
+    bilgi = f"{guncellenen} yeni maç sonuçlandı"
+    if iy_tamamlanan > 0:
+        bilgi += f", {iy_tamamlanan} maçın İY skoru eklendi"
+    bilgi += f". (Skor havuzu: {len(skor_havuzu)})"
+    if guncellenen == 0 and iy_tamamlanan == 0 and hatalar:
         bilgi += f" | Hata: {hatalar[0]}"
     return jsonify({"ok": True, "guncellenen": guncellenen, "mesaj": bilgi})
 
@@ -427,6 +453,13 @@ HTML_TEMPLATE = """
         .sum-item:last-child { border-right: none; }
         .sum-num { font-size: 15px; font-weight: 800; color: #006837; }
         .sum-lbl { font-size: 10px; color: #64748b; font-weight: 600; text-transform: uppercase; }
+        .limit-note {
+            text-align: center;
+            font-size: 11px;
+            color: #64748b;
+            margin: 4px 10px;
+            font-weight: 600;
+        }
         .match-card {
             background-color: #ffffff;
             margin: 8px 10px;
@@ -565,6 +598,10 @@ HTML_TEMPLATE = """
         </div>
     </div>
 
+    {% if mac_listesi|length >= 300 %}
+    <div class="limit-note">⚡ Performans koruması: Bu sekmede en güncel 300 maç listeleniyor (Tüm veritabanı analizde aktif).</div>
+    {% endif %}
+
     {% for item in mac_listesi %}
     {% set m = item.row %}
     {% set p = item.tahminler %}
@@ -633,7 +670,36 @@ HTML_TEMPLATE = """
                 toast.style.display = 'block';
                 sessionStorage.removeItem('sonMesaj');
             }
+
+            // Uygulamaya her girişte otomatik olarak 1 defa Bülteni Kaydet + Sonuçları Çek çalıştır
+            if (!sessionStorage.getItem('otoSenkronTamam')) {
+                sessionStorage.setItem('otoSenkronTamam', '1');
+                otomatikAcilisSenkronu();
+            }
         });
+
+        async function otomatikAcilisSenkronu() {
+            const btn1 = document.getElementById('btnBulten');
+            const btn2 = document.getElementById('btnSonuc');
+            const toast = document.getElementById('statusToast');
+            btn1.disabled = true;
+            btn2.disabled = true;
+            toast.innerText = '🔄 Açılış senkronizasyonu: Bülten ve sonuçlar güncelleniyor...';
+            toast.style.display = 'block';
+
+            try {
+                const r1 = await fetch('/bulten-cek?t=' + Date.now(), { method: 'POST' });
+                const d1 = await r1.json();
+                const r2 = await fetch('/sonuc-guncelle?t=' + Date.now(), { method: 'POST' });
+                const d2 = await r2.json();
+                sessionStorage.setItem('sonMesaj', (d1.mesaj || '') + ' | ' + (d2.mesaj || ''));
+                window.location.href = '/?filtre={{ filtre }}&r=' + Date.now();
+            } catch (err) {
+                btn1.disabled = false;
+                btn2.disabled = false;
+                toast.innerText = 'Otomatik güncelleme hatası: ' + err;
+            }
+        }
 
         function islemYap(endpoint, btnId, orijinalMetin) {
             const btn1 = document.getElementById('btnBulten');
@@ -676,14 +742,18 @@ def index():
     ust_gelen = sum(1 for r in biten_rows if r["kazanan_au"] == "Üst")
     ust_yuzde = round((ust_gelen / biten) * 100) if biten > 0 else 0
 
+    # Analiz her zaman veritabanındaki TÜM biten maçlar üzerinden yapılır
     yuksek_olasilik = gecmis_analiz_yap(biten_rows)
 
+    # Ekrana çizilecek listeler hız için en fazla 300 maç ile sınırlandırılır
     if filtre == "bitti":
-        ham_maclar = conn.execute("SELECT * FROM maclar WHERE durum='Bitti' ORDER BY mac_zamani DESC").fetchall()
-    elif filtre in ("bekliyor", "tahmin"):
+        ham_maclar = conn.execute("SELECT * FROM maclar WHERE durum='Bitti' ORDER BY mac_zamani DESC LIMIT 300").fetchall()
+    elif filtre == "bekliyor":
+        ham_maclar = conn.execute("SELECT * FROM maclar WHERE durum='Bekliyor' ORDER BY mac_zamani ASC LIMIT 300").fetchall()
+    elif filtre == "tahmin":
         ham_maclar = conn.execute("SELECT * FROM maclar WHERE durum='Bekliyor' ORDER BY mac_zamani ASC").fetchall()
     else:
-        ham_maclar = conn.execute("SELECT * FROM maclar ORDER BY durum ASC, mac_zamani ASC").fetchall()
+        ham_maclar = conn.execute("SELECT * FROM maclar ORDER BY durum ASC, mac_zamani ASC LIMIT 300").fetchall()
 
     mac_listesi = []
     tahmin_sayisi = 0
@@ -720,6 +790,7 @@ def index():
 
     if filtre == "tahmin":
         mac_listesi.sort(key=lambda x: x["max_yuzde"], reverse=True)
+        mac_listesi = mac_listesi[:300]
 
     conn.close()
     return render_template_string(
