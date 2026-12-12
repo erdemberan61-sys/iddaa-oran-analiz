@@ -46,7 +46,6 @@ def init_db():
             kazanan_iy TEXT
         )
     """)
-    # Henüz oynanma süresi (110 dk) dolmadığı halde yanlışlıkla 'Bitti' işaretlenen maçları sıfırla
     su_an = int(time.time())
     conn.execute("""
         UPDATE maclar SET
@@ -58,13 +57,12 @@ def init_db():
     conn.commit()
     conn.close()
 
-STOP_WORDS = {"fc", "fk", "sk", "cf", "sc", "ac", "as", "cd", "ca", "club", "spor", "united", "utd", "city", "town", "athletic", "real", "sporting", "de", "la", "el", "al", "bc", "ik", "bk", "if", "sv", "vfb", "vfl", "tsv", "afc", "rc", "ud", "sd", "ad", "cs"}
+STOP_WORDS = {"fc", "fk", "sk", "cf", "sc", "ac", "as", "cd", "ca", "club", "spor", "united", "utd", "city", "town", "athletic", "real", "sporting", "de", "la", "el", "al", "bc", "ik", "bk", "if", "sv", "vfb", "vfl", "tsv", "afc", "rc", "ud", "sd", "ad", "cs", "scm", "csm", "acs"}
 
 def kategori_etiketi(ad):
-    """Kadın (K/W) veya yaş grubu (U19/U21) farkını korur."""
     ad_l = (ad or "").lower()
     etiketler = set()
-    if re.search(r"\(k\)|\bwomen\b|\bfemenino\b|\bfeminine\b|\bfrauen\b", ad_l):
+    if re.search(r"\(k\)|\bwomen\b|\bfemenino\b|\bfeminine\b|\bfrauen\b|\bw\b", ad_l):
         etiketler.add("women")
     for u in re.findall(r"\bu\d{2}\b", ad_l):
         etiketler.add(u)
@@ -167,7 +165,6 @@ def bulten_cek():
 def sonuc_guncelle():
     su_an = int(time.time())
     conn = get_db()
-    # Yalnızca başlama saatinin üzerinden en az 110 dakika (6600 sn) geçmiş maçları sorgula
     bekleyenler = conn.execute(
         "SELECT * FROM maclar WHERE durum = 'Bekliyor' AND mac_zamani <= ?",
         (su_an - 6600,)
@@ -181,7 +178,38 @@ def sonuc_guncelle():
     skor_havuzu = []
     hatalar = []
 
-    for gun_farki in [-2, -1, 0]:
+    # 1. Kaynak: Sofascore Tüm Dünya Ligleri (Alt ligler + Kadınlar + Kupalar dahil)
+    sofa_headers = {
+        "User-Agent": "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36",
+        "Accept": "*/*",
+        "Referer": "https://www.sofascore.com/"
+    }
+    for gun_farki in [-1, 0]:
+        tarih_iso = (datetime.now() + timedelta(days=gun_farki)).strftime("%Y-%m-%d")
+        url = f"https://www.sofascore.com/api/v1/sport/football/scheduled-events/{tarih_iso}"
+        try:
+            r = requests.get(url, headers=sofa_headers, timeout=15)
+            if r.status_code == 200:
+                for ev in r.json().get("events", []):
+                    st_type = ev.get("status", {}).get("type", "")
+                    if st_type != "finished":
+                        continue
+                    h_score = ev.get("homeScore", {})
+                    a_score = ev.get("awayScore", {})
+                    ft_h = h_score.get("current")
+                    ft_a = a_score.get("current")
+                    ht_h = h_score.get("period1")
+                    ht_a = a_score.get("period1")
+                    if ft_h is not None and ft_a is not None:
+                        h_ad = ev.get("homeTeam", {}).get("name", "")
+                        a_ad = ev.get("awayTeam", {}).get("name", "")
+                        ev_ts = ev.get("startTimestamp")
+                        skor_havuzu.append((h_ad, a_ad, ev_ts, int(ft_h), int(ft_a), (int(ht_h) if ht_h is not None else None), (int(ht_a) if ht_a is not None else None)))
+        except Exception as e:
+            hatalar.append(f"Sofa:{e}")
+
+    # 2. Yedek Kaynak: ESPN Global Futbol Skorları
+    for gun_farki in [-1, 0]:
         tarih_str = (datetime.now() + timedelta(days=gun_farki)).strftime("%Y%m%d")
         url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={tarih_str}"
         try:
@@ -191,7 +219,6 @@ def sonuc_guncelle():
                 st_type = comp.get("status", {}).get("type", {})
                 if not st_type.get("completed"):
                     continue
-
                 ev_date_str = ev.get("date", "")
                 ev_ts = None
                 if ev_date_str:
@@ -200,7 +227,6 @@ def sonuc_guncelle():
                         ev_ts = int(dt.timestamp())
                     except Exception:
                         pass
-
                 comps = comp.get("competitors", [])
                 home = next((c for c in comps if c.get("homeAway") == "home"), None)
                 away = next((c for c in comps if c.get("homeAway") == "away"), None)
@@ -221,8 +247,7 @@ def sonuc_guncelle():
         bulunan = None
 
         for h_havuz, a_havuz, ev_ts, ft_h, ft_a, ht_h, ht_a in skor_havuzu:
-            # Maç saati ile skor saati arasında en fazla 12 saat fark olabilir
-            if ev_ts and mac_ts and abs(ev_ts - mac_ts) > 43200:
+            if ev_ts and mac_ts and abs(ev_ts - mac_ts) > 21600:
                 continue
             if isim_eslesir_mi(ev_ad, h_havuz) and isim_eslesir_mi(dep_ad, a_havuz):
                 bulunan = (ft_h, ft_a, ht_h, ht_a)
@@ -250,7 +275,7 @@ def sonuc_guncelle():
 
     conn.commit()
     conn.close()
-    bilgi = f"{guncellenen} maç sonuçlandı. (Süresi dolan: {len(bekleyenler)}, ESPN havuzu: {len(skor_havuzu)})"
+    bilgi = f"{guncellenen} maç sonuçlandı. (Süresi dolan: {len(bekleyenler)}, Skor havuzu: {len(skor_havuzu)})"
     if guncellenen == 0 and hatalar:
         bilgi += f" | Hata: {hatalar[0]}"
     return jsonify({"ok": True, "guncellenen": guncellenen, "mesaj": bilgi})
