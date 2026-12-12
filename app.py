@@ -3,7 +3,7 @@ import re
 import time
 import sqlite3
 import requests
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from flask import Flask, render_template_string, jsonify, request
 
 app = Flask(__name__)
@@ -46,10 +46,29 @@ def init_db():
             kazanan_iy TEXT
         )
     """)
+    # Henüz oynanma süresi (110 dk) dolmadığı halde yanlışlıkla 'Bitti' işaretlenen maçları sıfırla
+    su_an = int(time.time())
+    conn.execute("""
+        UPDATE maclar SET
+            durum = 'Bekliyor',
+            iy_skor = NULL, ms_skor = NULL,
+            kazanan_ms = NULL, kazanan_au = NULL, kazanan_kg = NULL, kazanan_iy = NULL
+        WHERE durum = 'Bitti' AND mac_zamani > ?
+    """, (su_an - 6600,))
     conn.commit()
     conn.close()
 
-STOP_WORDS = {"fc", "fk", "sk", "cf", "sc", "ac", "as", "cd", "ca", "club", "spor", "united", "utd", "city", "town", "athletic", "real", "sporting", "de", "la", "el", "al", "bc", "ik", "bk", "if", "sv", "vfb", "vfl", "tsv", "afc", "rc", "ud", "sd", "ad", "ca", "cs"}
+STOP_WORDS = {"fc", "fk", "sk", "cf", "sc", "ac", "as", "cd", "ca", "club", "spor", "united", "utd", "city", "town", "athletic", "real", "sporting", "de", "la", "el", "al", "bc", "ik", "bk", "if", "sv", "vfb", "vfl", "tsv", "afc", "rc", "ud", "sd", "ad", "cs"}
+
+def kategori_etiketi(ad):
+    """Kadın (K/W) veya yaş grubu (U19/U21) farkını korur."""
+    ad_l = (ad or "").lower()
+    etiketler = set()
+    if re.search(r"\(k\)|\bwomen\b|\bfemenino\b|\bfeminine\b|\bfrauen\b", ad_l):
+        etiketler.add("women")
+    for u in re.findall(r"\bu\d{2}\b", ad_l):
+        etiketler.add(u)
+    return etiketler
 
 def norm_isim(ad):
     if not ad:
@@ -63,6 +82,8 @@ def norm_isim(ad):
     return " ".join(kelimeler)
 
 def isim_eslesir_mi(iddaa_ad, dis_ad):
+    if kategori_etiketi(iddaa_ad) != kategori_etiketi(dis_ad):
+        return False
     n1 = norm_isim(iddaa_ad)
     n2 = norm_isim(dis_ad)
     if not n1 or not n2:
@@ -144,17 +165,22 @@ def bulten_cek():
 
 @app.route("/sonuc-guncelle", methods=["POST", "GET"])
 def sonuc_guncelle():
+    su_an = int(time.time())
     conn = get_db()
-    bekleyenler = conn.execute("SELECT * FROM maclar WHERE durum = 'Bekliyor'").fetchall()
+    # Yalnızca başlama saatinin üzerinden en az 110 dakika (6600 sn) geçmiş maçları sorgula
+    bekleyenler = conn.execute(
+        "SELECT * FROM maclar WHERE durum = 'Bekliyor' AND mac_zamani <= ?",
+        (su_an - 6600,)
+    ).fetchall()
+
     if not bekleyenler:
         conn.close()
-        return jsonify({"ok": True, "mesaj": "Bekleyen maç bulunmuyor."})
+        return jsonify({"ok": True, "mesaj": "Henüz süresi dolan bekleyen maç yok."})
 
-    # (ev_ad, dep_ad, ft_h, ft_a, ht_h, ht_a) listesi
+    # (ev_ad, dep_ad, event_ts, ft_h, ft_a, ht_h, ht_a)
     skor_havuzu = []
     hatalar = []
 
-    # 1. Kaynak: ESPN Global Futbol Skorları (Son 3 gün)
     for gun_farki in [-2, -1, 0]:
         tarih_str = (datetime.now() + timedelta(days=gun_farki)).strftime("%Y%m%d")
         url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/all/scoreboard?dates={tarih_str}"
@@ -165,6 +191,16 @@ def sonuc_guncelle():
                 st_type = comp.get("status", {}).get("type", {})
                 if not st_type.get("completed"):
                     continue
+
+                ev_date_str = ev.get("date", "")
+                ev_ts = None
+                if ev_date_str:
+                    try:
+                        dt = datetime.strptime(ev_date_str[:16], "%Y-%m-%dT%H:%M").replace(tzinfo=timezone.utc)
+                        ev_ts = int(dt.timestamp())
+                    except Exception:
+                        pass
+
                 comps = comp.get("competitors", [])
                 home = next((c for c in comps if c.get("homeAway") == "home"), None)
                 away = next((c for c in comps if c.get("homeAway") == "away"), None)
@@ -173,31 +209,21 @@ def sonuc_guncelle():
                     a_ad = away.get("team", {}).get("displayName", "")
                     h_short = home.get("team", {}).get("shortDisplayName", "")
                     a_short = away.get("team", {}).get("shortDisplayName", "")
-                    skor_havuzu.append((f"{h_ad} {h_short}", f"{a_ad} {a_short}", int(home["score"]), int(away["score"]), None, None))
+                    skor_havuzu.append((f"{h_ad} {h_short}", f"{a_ad} {a_short}", ev_ts, int(home["score"]), int(away["score"]), None, None))
         except Exception as e:
             hatalar.append(f"ESPN:{e}")
-
-    # 2. Kaynak: TheSportsDB (Güncel test anahtarı 123 ile son 3 gün)
-    for gun_farki in [-2, -1, 0]:
-        tarih_iso = (datetime.now() + timedelta(days=gun_farki)).strftime("%Y-%m-%d")
-        url = f"https://www.thesportsdb.com/api/v1/json/123/eventsday.php?d={tarih_iso}&s=Soccer"
-        try:
-            r = requests.get(url, headers=HEADERS, timeout=15).json()
-            for ev in (r.get("events") or []):
-                hs = ev.get("intHomeScore")
-                aws = ev.get("intAwayScore")
-                if hs is not None and aws is not None and str(hs).isdigit() and str(aws).isdigit():
-                    skor_havuzu.append((ev.get("strHomeTeam", ""), ev.get("strAwayTeam", ""), int(hs), int(aws), None, None))
-        except Exception as e:
-            hatalar.append(f"TSDB:{e}")
 
     guncellenen = 0
     for row in bekleyenler:
         ev_ad = row["ev_sahibi"]
         dep_ad = row["deplasman"]
+        mac_ts = row["mac_zamani"] or 0
         bulunan = None
 
-        for h_havuz, a_havuz, ft_h, ft_a, ht_h, ht_a in skor_havuzu:
+        for h_havuz, a_havuz, ev_ts, ft_h, ft_a, ht_h, ht_a in skor_havuzu:
+            # Maç saati ile skor saati arasında en fazla 12 saat fark olabilir
+            if ev_ts and mac_ts and abs(ev_ts - mac_ts) > 43200:
+                continue
             if isim_eslesir_mi(ev_ad, h_havuz) and isim_eslesir_mi(dep_ad, a_havuz):
                 bulunan = (ft_h, ft_a, ht_h, ht_a)
                 break
@@ -224,7 +250,7 @@ def sonuc_guncelle():
 
     conn.commit()
     conn.close()
-    bilgi = f"{guncellenen} maç sonuçlandı. (Taranan skor havuzu: {len(skor_havuzu)} maç)"
+    bilgi = f"{guncellenen} maç sonuçlandı. (Süresi dolan: {len(bekleyenler)}, ESPN havuzu: {len(skor_havuzu)})"
     if guncellenen == 0 and hatalar:
         bilgi += f" | Hata: {hatalar[0]}"
     return jsonify({"ok": True, "guncellenen": guncellenen, "mesaj": bilgi})
